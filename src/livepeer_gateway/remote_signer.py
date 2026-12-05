@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -110,6 +111,12 @@ async def get_signer_info(
     return _signer_material_from_json(data, url)
 
 
+class _PaymentDestinationRefused(LivepeerGatewayError):
+    def __init__(self, reason: Exception) -> None:
+        super().__init__("Payment refresh destination was refused")
+        self.reason = reason
+
+
 class LivePaymentSession:
     def __init__(
         self,
@@ -121,7 +128,10 @@ class LivePaymentSession:
         app: str | None = None,
         max_price: dict[str, Any] | None = None,
         max_refresh_retries: int = 3,
+        validate_url: Callable[[str], None] | None = None,
     ) -> None:
+        if validate_url is not None:
+            validate_url(challenge.payment_url)
         self._signer_url = signer_url
         self._signer_headers = _freeze_headers(signer_headers)
         self._type = type
@@ -130,6 +140,8 @@ class LivePaymentSession:
         self._max_price = dict(max_price) if max_price is not None else None
         self._max_refresh_retries = max(0, int(max_refresh_retries))
         self._state: dict[str, Any] | None = None
+        self._validate_url = validate_url
+        self._redirect_options = {"refuse_redirects": True} if validate_url is not None else {}
 
     @property
     def manifest_id(self) -> str:
@@ -137,6 +149,13 @@ class LivePaymentSession:
         return self._challenge.manifest_id
 
     async def get_payment(self) -> GetPaymentResponse:
+        try:
+            return await self._get_payment()
+        except _PaymentDestinationRefused as exc:
+            reason = exc.reason
+        raise reason
+
+    async def _get_payment(self) -> GetPaymentResponse:
         if not self._signer_url:
             return GetPaymentResponse(payment="", seg_creds=None)
 
@@ -160,17 +179,22 @@ class LivePaymentSession:
         Raises LivepeerHTTPError on error responses so callers can branch on
         the status code, and SkipPaymentCycle when the signer gates the cycle.
         """
+        await self._send_payment(self.get_payment)
+
+    async def _send_payment(self, get_payment: Callable[[], Awaitable[GetPaymentResponse]]) -> None:
         if not self._signer_url:
             return
 
         from .http import _post_empty
 
-        payment = await self.get_payment()
+        payment = await get_payment()
         headers = {
             "Livepeer-Payment": payment.payment,
             "Livepeer-Segment": payment.seg_creds,
         }
-        await _post_empty(self._challenge.payment_url, headers=headers, timeout=5.0)
+        await _post_empty(
+            self._challenge.payment_url, headers=headers, timeout=5.0, **self._redirect_options,
+        )
 
     async def run_payments(self) -> bool:
         """Keep a metered session funded until cancelled or the session ends.
@@ -182,10 +206,19 @@ class LivePaymentSession:
         while True:
             await asyncio.sleep(PAYMENT_INTERVAL_S)
             try:
-                await self.send_payment()
+                if self._validate_url is None:
+                    await self.send_payment()
+                else:
+                    await self._send_payment(self._get_payment)
             except SkipPaymentCycle as e:
                 _LOG.debug("Payment loop skipped cycle: %s", e)
+            except _PaymentDestinationRefused as e:
+                _LOG.info("Payment loop stopping: %s", e)
+                return False
             except LivepeerHTTPError as e:
+                if self._validate_url is not None and 300 <= e.status_code < 400:
+                    _LOG.info("Payment loop stopping after HTTP redirect (%d)", e.status_code)
+                    return False
                 # A 4xx will not change on a retry (404 gone, 409 fixed price,
                 # 403 mismatch), so stop rather than mint tickets nobody will
                 # honour. 408 and 429 are the two that do ask to be retried.
@@ -238,17 +271,22 @@ class LivePaymentSession:
     async def _refresh_payment_params(self) -> None:
         from .http import _http_origin, post_json
 
+        url = f"{_http_origin(self._challenge.payment_url)}/refresh-payment"
+        if self._validate_url is not None:
+            try:
+                self._validate_url(url)
+            except Exception as e:
+                raise _PaymentDestinationRefused(e) from e
         signer = await get_signer_info(self._signer_url or "", self._signer_headers)
         if not signer.address:
             raise PaymentError("Cannot refresh payment without signer address")
-
-        url = f"{_http_origin(self._challenge.payment_url)}/refresh-payment"
         data = await post_json(
             url,
             {
                 "sender": signer.address,
                 "manifest_id": self._challenge.manifest_id,
             },
+            **self._redirect_options,
         )
         payment_params = data.get("payment_params")
         if not isinstance(payment_params, str) or not payment_params:

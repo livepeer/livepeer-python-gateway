@@ -795,6 +795,7 @@ async def call_runner(
     timeout: float = ...,
     max_payment_challenge_retries: int = ...,
     on_payment_session: LivePaymentSessionCallback | None = ...,
+    validate_url: Callable[[str], None] | None = ...,
     stream: Literal[False] = False,
 ) -> LiveRunnerCallResult:
     pass
@@ -814,6 +815,7 @@ async def call_runner(
     timeout: float = ...,
     max_payment_challenge_retries: int = ...,
     on_payment_session: LivePaymentSessionCallback | None = ...,
+    validate_url: Callable[[str], None] | None = ...,
     stream: Literal[True],
 ) -> LiveRunnerCallStream:
     pass
@@ -832,6 +834,7 @@ async def call_runner(
     timeout: float = 5.0,
     max_payment_challenge_retries: int = 3,
     on_payment_session: LivePaymentSessionCallback | None = None,
+    validate_url: Callable[[str], None] | None = None,
     stream: bool = False,
 ) -> LiveRunnerCallResult | LiveRunnerCallStream:
     """Call a runner once and return its result (or a live stream if ``stream=True``).
@@ -846,6 +849,9 @@ async def call_runner(
 
     ``application/json`` and ``+json`` types parse into ``result.data``; anything else
     (an image, ndjson) comes back unparsed in ``result.content`` + ``result.content_type``.
+
+    With ``validate_url``, the synchronous callback must raise to reject a runner or payment URL.
+    Redirects from these endpoints are rejected before following them.
 
     The request asks for no particular format, so the app picks what it returns.
 
@@ -865,6 +871,9 @@ async def call_runner(
         runner_url = runner_url.strip() or (runner.url.strip() if runner is not None else "")
         if not runner_url:
             raise LivepeerGatewayError("Live runner call requires runner_url")
+        if validate_url is not None:
+            validate_url(runner_url)
+        redirect_options = {"refuse_redirects": True} if validate_url is not None else {}
         payment_type = _runner_payment_type(runner, payment_unit) if signer_url else ""
         probe_for_payment = state is not None and _is_onchain_single_shot(runner)
         max_price: LiveRunnerPriceInfo | None = None
@@ -896,6 +905,7 @@ async def call_runner(
                     challenge=challenge,
                     app=runner.app if runner is not None else None,
                     max_price=max_price.to_json() if max_price is not None else None,
+                    **({"validate_url": validate_url} if validate_url is not None else {}),
                 )
                 try:
                     payment = await payment_session.get_payment()
@@ -932,6 +942,7 @@ async def call_runner(
                         timeout=timeout,
                         allow_redirects=False,
                         read_response_body=False,
+                        **redirect_options,
                     )
                     raise LivepeerGatewayError(
                         f"Live runner payment challenge request expected HTTP 402 (url={runner_url})"
@@ -944,6 +955,7 @@ async def call_runner(
                         payload=payload,
                         headers=request_headers or None,
                         connect_timeout=timeout,
+                        **redirect_options,
                     )
                     call_stream = LiveRunnerCallStream(
                         resp.status,
@@ -975,6 +987,7 @@ async def call_runner(
                         payload=payload,
                         headers=request_headers,
                         timeout=timeout,
+                        **redirect_options,
                     )
                 finally:
                     await _stop_funding(pay_task)
@@ -1137,7 +1150,9 @@ async def stop_runner_session(
     session: LiveRunnerSession | LiveRunnerSessionRequest,
     *,
     timeout: float = 5.0,
+    validate_url: Callable[[str], None] | None = None,
 ) -> None:
+    """Stop a session. A URL validator also disables redirects for the stop request."""
     request_headers: dict[str, str] = {}
     if isinstance(session, LiveRunnerSession):
         # This helper is also the public cleanup path, so callers that do not
@@ -1156,10 +1171,13 @@ async def stop_runner_session(
         url = _join_endpoint(control_url, "stop")
         if isinstance(token, str) and token.strip():
             request_headers = {"Livepeer-Session-Token": token}
+    if validate_url is not None:
+        validate_url(url)
     await _post_empty(
         url,
         headers=request_headers,
         timeout=timeout,
+        **({"refuse_redirects": True} if validate_url is not None else {}),
     )
     if isinstance(session, LiveRunnerSession):
         session.released = True
