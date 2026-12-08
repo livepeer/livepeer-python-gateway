@@ -190,13 +190,11 @@ class TestLivePaymentSession:
             )
         ]
 
-    @pytest.mark.parametrize("guarded", [False, True])
     async def test_stateful_480_refreshes_params_from_payment_url_origin(
-        self, guarded: bool,
+        self,
     ) -> None:
         calls: list[tuple[str, dict[str, object]]] = []
         payment_requests = 0
-        checked = []
 
         async def _post_json(
             url: str,
@@ -204,11 +202,9 @@ class TestLivePaymentSession:
             *,
             headers: dict[str, str] | None = None,
             timeout: float = 5.0,
-            refuse_redirects: bool = False,
         ) -> dict[str, object]:
             nonlocal payment_requests
             del headers, timeout
-            assert refuse_redirects == (guarded and url.endswith("/refresh-payment"))
             calls.append((url, payload))
             if url == "https://signer.example.com/generate-live-payment":
                 payment_requests += 1
@@ -241,7 +237,6 @@ class TestLivePaymentSession:
                 "https://signer.example.com",
                 type="live",
                 challenge=_challenge(payment_params="old-payment-params"),
-                validate_url=checked.append if guarded else None,
                 max_price={
                     "price": 10.12,
                     "currency": "wei",
@@ -272,7 +267,6 @@ class TestLivePaymentSession:
         )
         assert calls[4][1]["orchestrator"] == "new-payment-params"
 
-        assert checked == ([_PAYMENT_URL, "https://orch.example.com/refresh-payment"] if guarded else [])
         assert session._challenge.payment_url == _PAYMENT_URL
         assert session.manifest_id == "manifest-1"
 

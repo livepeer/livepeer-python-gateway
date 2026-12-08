@@ -13,9 +13,11 @@ import asyncio
 import pytest
 from aiohttp import web
 
+from livepeer_gateway import remote_signer
 from livepeer_gateway.errors import LivepeerGatewayError, LivepeerHTTPError
 from livepeer_gateway.http import request_json
 from livepeer_gateway.live_runner import LiveRunnerSession, call_runner, stop_runner_session
+from livepeer_gateway.remote_signer import LivePaymentChallenge, LivePaymentSession
 
 FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-bytes" * 100
 
@@ -39,24 +41,26 @@ def _run(app: web.Application, scenario):
 
 def test_json_response_unchanged():
     async def handler(request):
+        if request.query.get("status") == "304":
+            return web.Response(status=304)
+        if request.path == "/stop":
+            raise web.HTTPTemporaryRedirect("/call")
         return web.json_response({"message": "hello", "session_id": " s1 "})
 
     app = web.Application()
     app.router.add_post("/call", handler)
-
-    async def redirect(request):
-        raise web.HTTPTemporaryRedirect("/call")
-
-    app.router.add_post("/stop", redirect)
+    app.router.add_post("/stop", handler)
 
     async def scenario(base):
         checked = []
+        runner_url = f"{base}/call?status=304"
         with pytest.raises(LivepeerHTTPError) as runner_error:
-            await call_runner(f"{base}/stop", payload={"x": 1}, stream=True, validate_url=checked.append)
+            await call_runner(runner_url, payload={"x": 1}, stream=True, validate_url=checked.append)
+        assert runner_error.value.status_code == 304
         with pytest.raises(LivepeerHTTPError) as stop_error:
             await stop_runner_session(LiveRunnerSession("session", "", base, base), validate_url=checked.append)
-        assert runner_error.value.status_code == stop_error.value.status_code == 307
-        assert checked == [f"{base}/stop", f"{base}/stop"]
+        assert stop_error.value.status_code == 307
+        assert checked == [runner_url, f"{base}/stop"]
         return await call_runner(f"{base}/stop", payload={"x": 1})
 
     result = _run(app, scenario)
@@ -64,6 +68,51 @@ def test_json_response_unchanged():
     assert result.session_id == "s1"
     assert result.content is None
     assert result.content_type == "application/json"
+
+
+@pytest.mark.parametrize("operation, endpoints", [
+    ("payment", ["/payment"]),
+    ("refresh", ["/sign-orchestrator-info", "/refresh-payment"]),
+    ("refuse-in-loop", []),
+    ("refuse-directly", []),
+])
+def test_payment_destination_policy(operation, endpoints, monkeypatch):
+    seen = []
+
+    async def handler(request):
+        seen.append(request.path)
+        if request.path == "/generate-live-payment":
+            if operation != "payment" and "state" in await request.json():
+                return web.Response(status=480)
+            return web.json_response({"payment": "ticket", "segCreds": "segment", "state": {}})
+        if request.path == "/sign-orchestrator-info":
+            return web.json_response({"address": "payer", "signature": "sig"})
+        raise web.HTTPTemporaryRedirect("/unexpected")
+
+    app = web.Application()
+    app.router.add_post("/{path:.*}", handler)
+    monkeypatch.setattr(remote_signer, "PAYMENT_INTERVAL_S", 0)
+    refusal = PermissionError("refresh URL refused")
+
+    async def scenario(base):
+        def validate(url):
+            if operation.startswith("refuse-") and url == f"{base}/refresh-payment":
+                raise refusal
+
+        session = LivePaymentSession(
+            base, type="live", challenge=LivePaymentChallenge("params", "session", f"{base}/payment"),
+            validate_url=validate,
+        )
+        await session.get_payment()
+        if operation == "refuse-directly":
+            with pytest.raises(PermissionError) as error:
+                await session.get_payment()
+            assert error.value is refusal
+        else:
+            assert not await asyncio.wait_for(session.run_payments(), 1)
+        assert seen == ["/generate-live-payment"] * 2 + endpoints
+
+    _run(app, scenario)
 
 
 def test_binary_response_returns_raw():

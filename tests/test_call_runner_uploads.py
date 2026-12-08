@@ -205,13 +205,17 @@ async def test_request_bodies(kwargs, expected, content_type, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("refresh", [False, True])
-async def test_payment_challenge_does_not_touch_source(stream, refresh, signer, no_loop_errors):
+@pytest.mark.parametrize("payment", ["accept", "refresh", "refuse"])
+async def test_payment_challenge_does_not_touch_source(stream, payment, signer, no_loop_errors):
+    refresh = payment == "refresh"
+    refusal = PermissionError("payment URL refused")
+    validate = mock.Mock(side_effect=[None, refusal] if payment == "refuse" else None)
     source = Source(b"one", b"two")
     attempts = 0
     sessions = []
 
     async def sign(*args, **kwargs):
+        validate.assert_called_with(CHALLENGE["payment_url"])
         assert source.iterations == source.reads == 0
         if refresh and signer.await_count == 1:
             raise SignerRefreshRequired("refresh")
@@ -241,16 +245,20 @@ async def test_payment_challenge_does_not_touch_source(stream, refresh, signer, 
         await respond(writer)
 
     async with serve(handler) as url:
-        result = await asyncio.wait_for(
-            call_runner(
-                url + "/upload?model=test", runner=candidate("http://unused", price="10"),
-                payload=StreamPayload(source=source, retry_buffer=False), method="PATCH",
-                signer_url="http://signer.example",
-                on_payment_session=sessions.append,
-                stream=stream,
-            ),
-            2,
+        call = call_runner(
+            url + "/upload?model=test", runner=candidate("http://unused", price="10"),
+            payload=StreamPayload(source=source, retry_buffer=False), method="PATCH",
+            signer_url="http://signer.example", validate_url=validate,
+            on_payment_session=sessions.append, stream=stream,
         )
+        if payment == "refuse":
+            with pytest.raises(PermissionError) as error:
+                await asyncio.wait_for(call, 2)
+            assert error.value is refusal
+            validate.assert_called_with(CHALLENGE["payment_url"])
+            signer.assert_not_awaited()
+            return
+        result = await asyncio.wait_for(call, 2)
         if stream:
             await result.aclose()
     assert attempts == (3 if refresh else 2)
