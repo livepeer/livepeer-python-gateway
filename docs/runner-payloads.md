@@ -21,7 +21,10 @@ All parameters except `runner_url` must be passed by keyword.
 | `payment_unit` | `None` | `"hour"`, `"seconds"`, or `"fixed"`. Defaults to the runner's pricing unit; an explicit value must agree with it. With neither, payment uses ongoing funding. |
 | `timeout` | `5.0` | Seconds per request attempt; see [timeouts](#timeouts) for streaming behavior. |
 | `max_payment_challenge_retries` | `3` | Payment retry budget, with additional allowance to refresh expired payment parameters. |
+| `validate_url` | `None` | Synchronous callback that raises to refuse a runner or Node-issued payment destination, including payment refresh URLs. Supplying it disables redirects for guarded requests. |
 | `stream` | `False` | Set to `True` for an incremental [response](#streaming-responses) as a `LiveRunnerCallStream`. |
+
+Call `stop_runner_session(session, validate_url=validate_url)` to validate the stop URL and reject redirects. Signer requests use the separately configured signer URL.
 
 ### Body types
 

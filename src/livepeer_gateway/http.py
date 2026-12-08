@@ -134,6 +134,7 @@ async def _request_body(
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
     allow_redirects: bool = True,
+    refuse_redirects: bool = False,
     read_response_body: bool = True,
 ) -> tuple[bytes, str]:
     """
@@ -150,6 +151,7 @@ async def _request_body(
         session, resp = await _open_request(
             url, method=method, payload=payload, headers=headers,
             timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=allow_redirects,
+            refuse_redirects=refuse_redirects,
         )
         async with session:
             try:
@@ -196,6 +198,7 @@ async def request_json(
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
+    refuse_redirects: bool = False,
 ) -> Any:
     """
     Make an async JSON HTTP request and parse the JSON response.
@@ -210,6 +213,7 @@ async def request_json(
         payload=payload,
         headers=headers,
         timeout=timeout,
+        refuse_redirects=refuse_redirects,
     )
     try:
         return json.loads(raw)
@@ -226,6 +230,7 @@ async def open_stream(
     payload: RunnerPayload | _StreamState = None,
     headers: dict[str, str] | None = None,
     connect_timeout: float = 10.0,
+    refuse_redirects: bool = False,
 ) -> tuple[aiohttp.ClientSession, aiohttp.ClientResponse]:
     """
     Open an HTTP request and return the live (session, response) without reading the
@@ -238,6 +243,7 @@ async def open_stream(
     try:
         return await _open_request(
             url, method=method, payload=payload, headers=headers,
+            refuse_redirects=refuse_redirects,
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=connect_timeout, sock_read=None),
         )
     except (TimeoutError, aiohttp.ClientError) as e:
@@ -254,9 +260,12 @@ async def _open_request(
     headers: dict[str, str] | None,
     timeout: aiohttp.ClientTimeout,
     allow_redirects: bool = True,
+    refuse_redirects: bool = False,
 ) -> tuple[aiohttp.ClientSession, aiohttp.ClientResponse]:
     method, headers, body = _request_parts(url, method=method, payload=payload, headers=headers)
     session = aiohttp.ClientSession(timeout=timeout)
+    if refuse_redirects:
+        allow_redirects = False
     if isinstance(payload, _StreamState):
         allow_redirects = False
         # aiohttp >= 3.10 may silently retry idempotent requests after disconnect.
@@ -270,6 +279,8 @@ async def _open_request(
             # aiohttp otherwise adds application/octet-stream even for an empty POST.
             skip_auto_headers={"Content-Type"} if payload is None else None,
         )
+        if refuse_redirects and 300 <= resp.status < 400:
+            _raise_http_json_error(resp.status, url)
         if _request_failed(resp.status, allow_redirects=allow_redirects):
             # Read before cancelling the writer: aiohttp 3.13 closes the socket
             # on cancellation, which can discard a fragmented payment challenge.
@@ -293,6 +304,7 @@ async def post_json(
     *,
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
+    refuse_redirects: bool = False,
 ) -> dict[str, Any]:
     """
     POST JSON to `url` and parse a JSON object response.
@@ -302,6 +314,7 @@ async def post_json(
         payload=payload,
         headers=headers,
         timeout=timeout,
+        refuse_redirects=refuse_redirects,
     )
     return _ensure_json_object(data, url=url)
 
@@ -323,6 +336,7 @@ async def _post_empty(
     *,
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
+    refuse_redirects: bool = False,
 ) -> None:
     """POST an empty body to ``url`` and discard the response."""
     await _request_body(
@@ -330,6 +344,7 @@ async def _post_empty(
         method="POST",
         headers=headers,
         timeout=timeout,
+        refuse_redirects=refuse_redirects,
     )
 
 
