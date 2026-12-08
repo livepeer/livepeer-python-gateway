@@ -112,9 +112,7 @@ async def get_signer_info(
 
 
 class _PaymentDestinationRefused(LivepeerGatewayError):
-    def __init__(self, reason: Exception) -> None:
-        super().__init__("Payment refresh destination was refused")
-        self.reason = reason
+    """Internal marker for a validator exception during payment refresh."""
 
 
 class LivePaymentSession:
@@ -152,7 +150,8 @@ class LivePaymentSession:
         try:
             return await self._get_payment()
         except _PaymentDestinationRefused as exc:
-            reason = exc.reason
+            reason = exc.__cause__
+        assert reason is not None
         raise reason
 
     async def _get_payment(self) -> GetPaymentResponse:
@@ -276,7 +275,7 @@ class LivePaymentSession:
             try:
                 self._validate_url(url)
             except Exception as e:
-                raise _PaymentDestinationRefused(e) from e
+                raise _PaymentDestinationRefused("Payment refresh destination was refused") from e
         signer = await get_signer_info(self._signer_url or "", self._signer_headers)
         if not signer.address:
             raise PaymentError("Cannot refresh payment without signer address")

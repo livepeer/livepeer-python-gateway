@@ -24,7 +24,7 @@ All parameters except `runner_url` must be passed by keyword.
 | `validate_url` | `None` | Synchronous callback that raises to refuse a runner or Node-issued payment destination, including payment refresh URLs. Supplying it disables redirects for guarded requests. |
 | `stream` | `False` | Set to `True` for an incremental [response](#streaming-responses) as a `LiveRunnerCallStream`. |
 
-Pass the same validator to `stop_runner_session()` to validate the stop URL and disable redirects. Signer requests use the separately configured signer URL.
+Call `stop_runner_session(session, validate_url=validate_url)` to validate the stop URL and reject redirects. Signer requests use the separately configured signer URL.
 
 ### Body types
 

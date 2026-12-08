@@ -15,7 +15,7 @@ from aiohttp import web
 
 from livepeer_gateway.errors import LivepeerGatewayError, LivepeerHTTPError
 from livepeer_gateway.http import request_json
-from livepeer_gateway.live_runner import call_runner
+from livepeer_gateway.live_runner import LiveRunnerSession, call_runner, stop_runner_session
 
 FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-bytes" * 100
 
@@ -44,8 +44,20 @@ def test_json_response_unchanged():
     app = web.Application()
     app.router.add_post("/call", handler)
 
+    async def redirect(request):
+        raise web.HTTPTemporaryRedirect("/call")
+
+    app.router.add_post("/stop", redirect)
+
     async def scenario(base):
-        return await call_runner(f"{base}/call", payload={"x": 1})
+        checked = []
+        with pytest.raises(LivepeerHTTPError) as runner_error:
+            await call_runner(f"{base}/stop", payload={"x": 1}, stream=True, validate_url=checked.append)
+        with pytest.raises(LivepeerHTTPError) as stop_error:
+            await stop_runner_session(LiveRunnerSession("session", "", base, base), validate_url=checked.append)
+        assert runner_error.value.status_code == stop_error.value.status_code == 307
+        assert checked == [f"{base}/stop", f"{base}/stop"]
+        return await call_runner(f"{base}/stop", payload={"x": 1})
 
     result = _run(app, scenario)
     assert result.data == {"message": "hello", "session_id": " s1 "}
