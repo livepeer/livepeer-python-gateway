@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-10
+
 ### Added
 
 - `LiveRunnerRegistration.stop_session()` to stop reserved sessions
@@ -13,11 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `call_runner(on_payment_session=...)` callback for each new payment session
 - `LivePaymentSession.manifest_id` for payment attribution
 - Flexible request body types on call_runner and selectors.
+- Optional `validate_url` callbacks for runner calls and session stops to
+  enforce destination policies and reject redirects on guarded requests.
 
 ### Changed
 
 - `discover_orchestrators` is now asynchronous and must be awaited, including
   when given explicit orchestrator addresses.
+- Single-shot on-chain runner calls obtain a payment challenge before reading
+  streaming request bodies.
+
+### Fixed
+
+- Refresh the orchestrator-to-runner (O2R) reader after Live Runner
+  re-registration so sessions can resume receiving events.
 
 ### Removed
 
@@ -64,5 +75,6 @@ The first stable release of the Livepeer Python SDK.
   `grpcio>=1.76.0` and `protobuf>=6.31.1`.
 - Completed the package metadata and documented installation from PyPI.
 
-[Unreleased]: https://github.com/livepeer/livepeer-python-gateway/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/livepeer/livepeer-python-gateway/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/livepeer/livepeer-python-gateway/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/livepeer/livepeer-python-gateway/releases/tag/v1.0.0
