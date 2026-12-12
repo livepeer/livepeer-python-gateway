@@ -22,6 +22,7 @@ from .live_runner import (
     call_runner,
 )
 from .runner_payload import RunnerPayload, _ReplayUnavailableError, _StreamState, _stream_state
+from .token import parse_token
 
 _LOG = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class RunnerSelectionCursor:
 
 async def runner_selector(
     *,
+    token: str | None = None,
     body: RunnerPayload = None,
     content_type: str | None = None,
     method: str = "POST",
@@ -152,6 +154,21 @@ async def runner_selector(
     gpu: FilterValue | None = None,
     timeout: float = 5.0,
 ) -> RunnerSelectionCursor:
+    """Discover runners and return a cursor for calling them.
+
+    Non-null fields in the optional base64-encoded JSON token take precedence
+    over their corresponding discovery and signer arguments.
+    """
+    if token is not None:
+        token_fields = {
+            key: value for key, value in parse_token(token).items() if value is not None
+        }
+        orchestrators = token_fields.get("orchestrators", orchestrators)
+        signer_url = token_fields.get("signer", signer_url)
+        signer_headers = token_fields.get("signer_headers", signer_headers)
+        discovery_url = token_fields.get("discovery", discovery_url)
+        discovery_headers = token_fields.get("discovery_headers", discovery_headers)
+
     if orchestrators is not None:
         entries = await discover_orchestrator_runners(
             orchestrators,
@@ -187,6 +204,7 @@ async def runner_selector(
 
 async def reserve_session(
     *,
+    token: str | None = None,
     signer_url: str | None = None,
     signer_headers: dict[str, str] | None = None,
     discovery_url: str | None = None,
@@ -196,7 +214,9 @@ async def reserve_session(
     gpu: FilterValue | None = None,
     timeout: float = 5.0,
 ) -> LiveRunnerSession:
+    """Reserve a persistent session using the same token options as runner_selector()."""
     cursor = await runner_selector(
+        token=token,
         orchestrators=orchestrators,
         signer_url=signer_url,
         signer_headers=signer_headers,

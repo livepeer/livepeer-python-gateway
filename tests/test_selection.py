@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 from unittest import mock
 
 import pytest
@@ -8,6 +10,10 @@ import pytest
 from livepeer_gateway import selection
 from livepeer_gateway.errors import LivepeerGatewayError, NoRunnerAvailableError
 from livepeer_gateway.live_runner import LiveRunnerCallResult, LiveRunnerInstance
+
+
+def _encode_token(payload: dict[str, object]) -> str:
+    return base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
 
 
 class TestRunnerSelection:
@@ -236,48 +242,47 @@ class TestRunnerSelection:
         )
         assert result.runner_url == "https://orch-b.example.com/apps/a/session"
 
+    @pytest.mark.parametrize(
+        ("token_fields", "expected_orchestrators"),
+        [
+            pytest.param(None, ["https://orch.example.com/base"], id="no-token"),
+            pytest.param(
+                {"orchestrators": None, "discovery": "https://token.example.com/discovery"},
+                ["https://orch.example.com/base"],
+                id="explicit-orchestrators",
+            ),
+            pytest.param(
+                {
+                    "orchestrators": ["https://token-orch.example.com"],
+                    "discovery": "https://token.example.com/discovery",
+                },
+                ["https://token-orch.example.com"],
+                id="token-orchestrators",
+            ),
+        ],
+    )
     async def test_runner_selector_orchestrators_take_precedence_over_discovery_url(
-        self,
+        self, token_fields: dict[str, object] | None, expected_orchestrators: list[str]
     ) -> None:
-        async def _call_runner(
-            *,
-            runner: LiveRunnerInstance,
-            payload: dict[str, object],
-            method: str,
-            timeout: float,
-        ) -> LiveRunnerCallResult:
-            del payload, method, timeout
-            return LiveRunnerCallResult(
-                {"ok": True}, runner_url=runner.url, runner=runner
-            )
-
+        token = _encode_token(token_fields) if token_fields is not None else None
         with (
             mock.patch.object(
-                selection,
-                "discover_orchestrator_runners",
-                return_value=[
-                    _entry(
-                        [
-                            {
-                                "url": "https://orch.example.com/base/apps/a/session",
-                                "app": "app-a",
-                            }
-                        ]
-                    )
-                ],
-            ) as discover_orchestrator_runners_mock,
-            mock.patch.object(selection, "call_runner", side_effect=_call_runner),
+                selection, "discover_orchestrator_runners", return_value=_discovery_entries()
+            ) as discover_orchestrators_mock,
+            mock.patch.object(selection, "discover_runners") as discover_runners_mock,
         ):
-            cursor = await selection.runner_selector(
+            await selection.runner_selector(
+                token=token,
                 orchestrators=["https://orch.example.com/base"],
                 discovery_url="https://explicit.example.com/discovery",
             )
-            await cursor.next()
 
-        discover_orchestrator_runners_mock.assert_awaited_once()
-        assert discover_orchestrator_runners_mock.call_args.args[0] == [
-            "https://orch.example.com/base"
-        ]
+        discover_orchestrators_mock.assert_awaited_once_with(
+            expected_orchestrators,
+            app=None,
+            gpu=None,
+        )
+        discover_runners_mock.assert_not_awaited()
 
     async def test_runner_selector_accepts_orchestrator_list_and_skips_empty_discoveries(
         self,
@@ -331,15 +336,26 @@ class TestRunnerSelection:
         with pytest.raises(LivepeerGatewayError):
             await selection.runner_selector(orchestrators="ftp://orch.example.com")
 
-    async def test_reserve_session_returns_session_from_call_result(self) -> None:
+    @pytest.mark.parametrize(
+        ("discovery_url", "token"),
+        [
+            pytest.param("https://example.com/discovery", None, id="explicit-discovery"),
+            pytest.param(
+                None,
+                _encode_token({"discovery": "https://example.com/discovery", "signer": None}),
+                id="token-discovery",
+            ),
+        ],
+    )
+    async def test_reserve_session_returns_session_from_call_result(
+        self, discovery_url: str | None, token: str | None
+    ) -> None:
+        signer_url = "https://signer.example.com"
+        signer_headers = {"Authorization": "Bearer explicit-signer"}
+
         async def _call_runner(
-            *,
-            runner: LiveRunnerInstance,
-            payload: dict[str, object],
-            method: str,
-            timeout: float,
+            *, runner: LiveRunnerInstance, **_: object
         ) -> LiveRunnerCallResult:
-            del payload, method, timeout
             return LiveRunnerCallResult(
                 {
                     "session_id": "session-1",
@@ -358,13 +374,25 @@ class TestRunnerSelection:
                 return_value=[
                     _entry([{"url": "https://orch-a/apps/a/session", "app": "app-a"}])
                 ],
-            ),
+            ) as discover_runners_mock,
             mock.patch.object(selection, "call_runner", side_effect=_call_runner),
         ):
             session = await selection.reserve_session(
-                discovery_url="https://example.com/discovery", app="app-a"
+                token=token,
+                discovery_url=discovery_url,
+                signer_url=signer_url,
+                signer_headers=signer_headers,
+                app="app-a",
             )
 
+        discover_runners_mock.assert_awaited_once_with(
+            signer_url=signer_url,
+            signer_headers=signer_headers,
+            discovery_url="https://example.com/discovery",
+            discovery_headers=None,
+            app="app-a",
+            gpu=None,
+        )
         assert session.session_id == "session-1"
         assert session.app_url == "https://orch-a/apps/a/app"
         assert session.runner_url == "https://orch-a/apps/a/session"
@@ -399,47 +427,85 @@ class TestRunnerSelection:
                     discovery_url="https://example.com/discovery", app="app-a"
                 )
 
-    async def test_runner_selector_supports_single_shot_url(self) -> None:
+    @pytest.mark.parametrize(
+        "signer_headers",
+        [{"Authorization": "Bearer token-signer"}, {}],
+        ids=["token-headers", "empty-token-headers"],
+    )
+    async def test_runner_selector_uses_token_for_single_shot_call(
+        self, signer_headers: dict[str, str]
+    ) -> None:
+        signer_url = "https://token-signer.example.com"
+        discovery_url = "https://token.example.com/discovery"
+        discovery_headers = {"Authorization": "Bearer token-discovery"}
+        token = _encode_token({
+            "signer": signer_url,
+            "signer_headers": signer_headers,
+            "discovery": discovery_url,
+            "discovery_headers": discovery_headers,
+        })
+        runner_info: dict[str, object] = {
+            "url": "https://orch-a/apps/story-runner/app",
+            "app": "livepeer/read-story",
+            "mode": "single-shot",
+        }
+
         async def _call_runner(
-            *,
-            runner: LiveRunnerInstance,
-            payload: dict[str, object],
-            method: str,
-            timeout: float,
+            *, runner: LiveRunnerInstance, **_: object
         ) -> LiveRunnerCallResult:
-            del payload, method, timeout
             return LiveRunnerCallResult(
                 {"text": "story"}, runner_url=runner.url, runner=runner
             )
 
         with (
             mock.patch.object(
-                selection,
-                "discover_runners",
-                return_value=[
-                    _entry(
-                        [
-                            {
-                                "url": "https://orch-a/apps/story-runner/app",
-                                "app": "livepeer/read-story",
-                                "mode": "single-shot",
-                            }
-                        ]
-                    )
-                ],
-            ),
-            mock.patch.object(selection, "call_runner", side_effect=_call_runner),
+                selection, "discover_runners", return_value=[_entry([runner_info])]
+            ) as discover_runners_mock,
+            mock.patch.object(selection, "call_runner", side_effect=_call_runner) as call_mock,
         ):
             cursor = await selection.runner_selector(
-                discovery_url="https://example.com/discovery",
+                token=token,
+                signer_url="https://explicit-signer.example.com",
+                signer_headers={"X-Explicit": "signer"},
+                discovery_url="https://explicit.example.com/discovery",
+                discovery_headers={"X-Explicit": "discovery"},
                 app="livepeer/read-story",
             )
             result = await cursor.next()
 
+        discover_runners_mock.assert_awaited_once_with(
+            signer_url=signer_url,
+            signer_headers=signer_headers,
+            discovery_url=discovery_url,
+            discovery_headers=discovery_headers,
+            app="livepeer/read-story",
+            gpu=None,
+        )
+        assert call_mock.call_args.kwargs["signer_url"] == signer_url
+        assert call_mock.call_args.kwargs["signer_headers"] == signer_headers
         candidate = result.runner
         assert candidate is not None
         assert candidate.mode == "single-shot"
         assert result.data == {"text": "story"}
+
+    @pytest.mark.parametrize("entry_point", ["runner_selector", "reserve_session"])
+    @pytest.mark.parametrize("token", ["not-base64", ""], ids=["invalid-token", "empty-token"])
+    async def test_malformed_token_fails_before_discovery(
+        self, entry_point: str, token: str
+    ) -> None:
+        with (
+            mock.patch.object(selection, "discover_runners") as discover_runners_mock,
+            mock.patch.object(selection, "discover_orchestrator_runners") as discover_orch_mock,
+            pytest.raises(LivepeerGatewayError, match="Invalid token:"),
+        ):
+            await getattr(selection, entry_point)(
+                token=token,
+                orchestrators=["https://orch.example.com"],
+                discovery_url="https://example.com/discovery",
+            )
+
+        discover_runners_mock.assert_not_awaited()
+        discover_orch_mock.assert_not_awaited()
 
     async def test_runner_selector_call_failures_raise_aggregate_error(self) -> None:
         async def _call_runner(

@@ -158,6 +158,8 @@ around the operation if you need an overall deadline.
 body to subsequent candidates. Responses are always read in full.
 Await each `cursor.next()` before calling it again.
 
+For gateway token fields and precedence, see the [README](../README).
+
 Use an async context manager or `await cursor.aclose()` when finished with the
 cursor. Closing it ends selection but leaves your file open.
 
@@ -165,10 +167,10 @@ cursor. Closing it ends selection but leaves your file open.
 from livepeer_gateway import runner_selector
 
 
-async def upload_to_available_runner(path, discovery_url):
+async def upload_to_available_runner(path, token):
     with open(path, "rb") as audio:
         async with await runner_selector(
-            discovery_url=discovery_url,
+            token=token,
             app="example/transcribe",
             body=audio,
             content_type="audio/wav",
