@@ -214,7 +214,6 @@ async def reserve_session(
     gpu: FilterValue | None = None,
     timeout: float = 5.0,
 ) -> LiveRunnerSession:
-    """Reserve a persistent session using the same token options as runner_selector()."""
     cursor = await runner_selector(
         token=token,
         orchestrators=orchestrators,
