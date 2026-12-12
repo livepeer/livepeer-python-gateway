@@ -54,7 +54,7 @@ Inspect a matching runner's discovery metadata:
 uv run examples/select_runner.py http://localhost:8935 --app livepeer-sample/echo
 ```
 
-Runner discovery uses explicit `orchestrators` (their `/discovery` endpoints),
+Runner discovery uses configured `orchestrators` (their `/discovery` endpoints),
 then `discovery_url`, then the endpoint derived from `signer_url`.
 
 Reserve a persistent session using a gateway token and release it on exit:
@@ -62,19 +62,11 @@ Reserve a persistent session using a gateway token and release it on exit:
 ```python
 import asyncio
 
-from livepeer_gateway import parse_token, reserve_session
+from livepeer_gateway import reserve_session
 
 
 async def main(token):
-    config = parse_token(token)
-    async with await reserve_session(
-        app="livepeer-sample/echo",
-        orchestrators=config.get("orchestrators"),
-        signer_url=config.get("signer"),
-        signer_headers=config.get("signer_headers"),
-        discovery_url=config.get("discovery"),
-        discovery_headers=config.get("discovery_headers"),
-    ) as session:
+    async with await reserve_session(token=token, app="livepeer-sample/echo") as session:
         print(session.app_url)
 
 
@@ -108,5 +100,9 @@ async def read_packets(output_url):
 | `discovery` | `string` (optional) | Discovery endpoint URL |
 | `discovery_headers` | `{"key": "value"}` (optional) | Extra HTTP headers sent to an explicit discovery endpoint |
 
-Parse tokens with `parse_token()` and pass the resulting fields explicitly to
-runner APIs, as shown above.
+Pass `token=` to `reserve_session()` or `runner_selector()`. Non-null token
+fields override their matching arguments. Missing or null fields fall back to
+the arguments. A token header dictionary replaces the matching dictionary in
+full. URLs and headers resolve independently, so a signer or discovery URL
+from the token can receive headers passed as arguments. Use `parse_token()`
+to read the fields directly.
