@@ -140,7 +140,7 @@ def _json_size(value: object) -> int:
 
 def app_entry_budget(app: LiveRunnerApp, *, gpu: LiveRunnerGPU | None = None) -> int:
     """Worst-case bytes `app` adds to a heartbeat body: its entry, its node id and a session id per slot."""
-    return _json_size(app.entry(gpu=gpu)) + 1 + _APP_ID_RESERVE_BYTES + app.capacity * SESSION_ID_RESERVE_BYTES
+    return _json_size(app.entry(gpu=gpu)) + 1 + _APP_ID_RESERVE_BYTES + max(app.capacity, 1) * SESSION_ID_RESERVE_BYTES
 
 
 def plan_runner_batches(
@@ -631,6 +631,7 @@ class LiveRunnerAppGroup:
         )
         self._closed = False
         self._signal_task: asyncio.Task[None] | None = None
+        self._handles: dict[str, LiveRunnerAppHandle] = {}
 
     @property
     def apps(self) -> dict[str, LiveRunnerAppHandle]:
@@ -666,7 +667,7 @@ class LiveRunnerAppGroup:
                 timeout=self._timeout,
                 heartbeat_interval_s=self._heartbeat_interval_s,
                 unregister_on_close=self._unregister_on_close,
-                on_registered=self._save_state,
+                on_registered=self._on_registered,
             )
             try:
                 await runner.start()
@@ -766,6 +767,14 @@ class LiveRunnerAppGroup:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
+
+    def handle(self, key: str) -> LiveRunnerAppHandle | None:
+        """The handle of app `key` once its runner has registered (also during that runner's start), else None."""
+        return self._handles.get(key)
+
+    def _on_registered(self, runner: LiveRunnerAppsRegistration) -> None:
+        self._handles.update(runner.apps)
+        self._save_state(runner)
 
     def _save_state(self, registering: LiveRunnerAppsRegistration | None = None) -> None:
         runners = [*self.runners, *([registering] if registering is not None and registering not in self.runners else [])]

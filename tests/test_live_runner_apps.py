@@ -181,6 +181,8 @@ class TestRegister:
         assert confirm["seq"] > first["seq"]
         assert [a["id"] for a in confirm["apps"]] == list(node.runners[runner.runner_id]["apps"])
         handle = group.apps["storyboard/fal-model-0007--1080p-10s"]
+        assert group.handle("storyboard/fal-model-0007--1080p-10s") is handle
+        assert group.handle("missing") is None
         assert handle.runner_id.startswith("app-") and handle.owner_runner_id == runner.runner_id
 
     async def test_each_later_heartbeat_raises_seq(self) -> None:
