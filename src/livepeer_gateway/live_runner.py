@@ -404,24 +404,23 @@ class LiveRunnerRegistration:
         self._app_sessions: dict[str, dict[str, str]] = {}
         self.o2r_channel: LiveRunnerTrickleChannel | None = None
         self._o2r_reader: ChannelReader | None = None
-        self._closed = False
         self._startup_lock = asyncio.Lock()
         self._start_attempted = False
-        self._task: asyncio.Task[None] | None = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
 
     async def start(self) -> LiveRunnerRegistration:
-        if self._closed:
+        if self._close_task is not None:
             raise LivepeerGatewayError("Live runner registration is closed")
         async with self._startup_lock:
-            if self._task is None:
-                if self._closed:
+            if self._heartbeat_task is None:
+                if self._close_task is not None:
                     raise LivepeerGatewayError("Live runner registration is closed")
                 if self._use_app_snapshot and self._start_attempted:
                     raise LivepeerGatewayError("Live runner snapshot startup already attempted")
                 self._start_attempted = True
                 await self._send_heartbeat()
-                self._task = asyncio.create_task(self._heartbeat_loop())
+                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return self
 
     @property
@@ -449,7 +448,6 @@ class LiveRunnerRegistration:
     async def close(self) -> None:
         caller = asyncio.current_task()
         if self._close_task is None:
-            self._closed = True
             self._close_task = asyncio.create_task(self._close(caller))
         elif self._o2r_reader is not None and self._o2r_reader.callback_task() is caller:
             # Cleanup may be waiting for this callback to exit.
@@ -458,9 +456,9 @@ class LiveRunnerRegistration:
 
     async def _close(self, caller: asyncio.Task[Any] | None) -> None:
         async with self._startup_lock:
-            task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
+            heartbeat_task, self._heartbeat_task = self._heartbeat_task, None
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
 
         o2r_reader = self._o2r_reader
         if o2r_reader is not None and o2r_reader.callback_task() is not caller:
@@ -470,9 +468,9 @@ class LiveRunnerRegistration:
                 _LOG.exception("Live runner O2R reader failed during shutdown")
         self._o2r_reader = None
 
-        if task is not None:
+        if heartbeat_task is not None:
             try:
-                await task
+                await heartbeat_task
             except asyncio.CancelledError:
                 _LOG.debug("Live runner heartbeat task cancelled during shutdown")
             except Exception:
@@ -587,9 +585,9 @@ class LiveRunnerRegistration:
         return payload
 
     async def _heartbeat_loop(self) -> None:
-        while not self._closed:
+        while self._close_task is None:
             await asyncio.sleep(self.heartbeat_interval_s)
-            if self._closed:
+            if self._close_task is not None:
                 return
             try:
                 await self._send_heartbeat()
@@ -693,7 +691,7 @@ class LiveRunnerRegistration:
         )
 
     def _start_o2r(self, value: object) -> None:
-        if self._closed:
+        if self._close_task is not None:
             return
         if not _is_trickle_channel_response(value):
             if value is not None:
@@ -721,7 +719,9 @@ class LiveRunnerRegistration:
         async def on_event(message: dict[str, Any]) -> None:
             if self._o2r_reader is reader:
                 await self._handle_o2r_message(message)
-            if (self._closed or self._o2r_reader is not reader) and reader.callback_task() is asyncio.current_task():
+            if (
+                self._close_task is not None or self._o2r_reader is not reader
+            ) and reader.callback_task() is asyncio.current_task():
                 raise asyncio.CancelledError
 
         reader = ChannelReader(url, start_seq=start_seq, on_event=on_event)
@@ -736,7 +736,7 @@ class LiveRunnerRegistration:
                 task.cancel()
 
     async def _handle_o2r_message(self, message: dict[str, Any]) -> None:
-        if self._closed or message.get("keep") == "alive":
+        if self._close_task is not None or message.get("keep") == "alive":
             return
 
         event = message.get("event")
