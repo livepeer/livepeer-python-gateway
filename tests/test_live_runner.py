@@ -2369,6 +2369,89 @@ class TestLiveRunnerAppSnapshots:
             headers={"Authorization": "heartbeat-token"}, timeout=0,
         )
 
+    async def test_start_cannot_overtake_a_close_already_in_progress(self, post_json, post_empty) -> None:
+        post_json.return_value = _snapshot_response(o2r=None)
+        reg = _snapshot_registration()
+        close = asyncio.create_task(reg.close())
+        await asyncio.sleep(0)
+        try:
+            with pytest.raises(LivepeerGatewayError, match="registration is closed"):
+                await reg.start()
+        finally:
+            await asyncio.wait_for(close, timeout=1)
+        post_json.assert_not_awaited()
+        post_empty.assert_not_awaited()
+
+    @pytest.mark.parametrize("pause_at_o2r", [True, False], ids=["o2r", "unregister"])
+    async def test_close_finishes_shared_cleanup_after_a_caller_is_cancelled(
+        self, pause_at_o2r, post_json, post_empty,
+    ) -> None:
+        paused, finish = asyncio.Event(), asyncio.Event()
+
+        async def pause():
+            paused.set()
+            await finish.wait()
+
+        class Reader(_FakeO2RReader):
+            async def close(self, **kwargs):
+                await super().close(**kwargs)
+                if pause_at_o2r:
+                    await pause()
+
+        post_json.return_value = _snapshot_response()
+
+        async def unregister(*args, **kwargs):
+            if not pause_at_o2r:
+                await pause()
+
+        post_empty.side_effect = unregister
+        with mock.patch.object(live_runner, "ChannelReader", Reader):
+            reg = await _snapshot_registration().start()
+            first = asyncio.create_task(reg.close())
+            await asyncio.wait_for(paused.wait(), timeout=1)
+            second = asyncio.create_task(reg.close())
+            first.cancel()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert not second.done()
+            finally:
+                finish.set()
+                await asyncio.wait_for(second, timeout=1)
+            await reg.close()
+        post_empty.assert_awaited_once()
+
+    @pytest.mark.parametrize("close_from_callback", [True, False], ids=["initiates", "reenters"])
+    async def test_o2r_callback_can_close_without_waiting_for_itself(
+        self, close_from_callback, post_json, post_empty,
+    ) -> None:
+        entered, returned = asyncio.Event(), asyncio.Event()
+
+        async def on_reserve(event):
+            entered.set()
+            if not close_from_callback:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Future()
+            await reg.close()
+            returned.set()
+
+        async def receive_events(self, **kwargs):
+            yield {"event": "reserved", "app_id": "first", "session": "one"}
+            await asyncio.Future()
+
+        post_json.return_value = _snapshot_response()
+        with mock.patch.object(live_runner.ChannelReader, "__call__", receive_events):
+            reg = await _snapshot_registration(on_session_reserve=on_reserve).start()
+            reader = reg._o2r_reader
+            assert reader is not None
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            if not close_from_callback:
+                await asyncio.wait_for(reg.close(), timeout=1)
+            await asyncio.wait_for(returned.wait(), timeout=1)
+            with pytest.raises(asyncio.CancelledError):
+                await reader.wait_callback(timeout=1)
+        post_empty.assert_awaited_once()
+
 
 class TestLiveRunnerGPU:
     def test_pynvml_detects_process_gpu(self) -> None:
