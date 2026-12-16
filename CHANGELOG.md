@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Register multiple runner apps with `apps=`, including app-scoped session callbacks and controls.
 - `LiveRunnerRegistration.stop_session()` to stop reserved sessions
 - `LiveRunnerSessionEvent.session_token` field for session management
 - `call_runner(on_payment_session=...)` callback for each new payment session
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Runner session helpers prefer `Livepeer-Runner-Route` over the `runner_id=` fallback.
 - `discover_orchestrators` is now asynchronous and must be awaited, including
   when given explicit orchestrator addresses.
 - Single-shot on-chain runner calls obtain a payment challenge before reading

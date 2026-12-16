@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from livepeer_gateway import live_runner
+from livepeer_gateway import LiveRunnerAppOptions, live_runner
 from livepeer_gateway.errors import (
     LivepeerGatewayError,
     LivepeerHTTPError,
@@ -844,6 +844,7 @@ class _FakeO2RReader:
     ) -> None:
         self.events_url = events_url
         self.start_seq = start_seq
+        self._next_seq = start_seq
         self.on_event = on_event
         self.closed = False
         self._task = asyncio.create_task(asyncio.Event().wait())
@@ -1113,6 +1114,7 @@ class TestLiveRunnerRegistration:
             "session-b",
         ]
         assert sync_events[0].event == "reserved"
+        assert sync_events[0].app_id == reg.runner_id
         assert sync_events[0].timestamp == "2026-05-20T17:00:00Z"
         assert [event.session_id for event in async_events] == ["session-b", "missing"]
         assert async_events[0].event == "released"
@@ -2017,6 +2019,355 @@ class TestLiveRunnerRegistration:
                 5.0,
             ),
         ]
+
+
+def _snapshot_registration(**kwargs) -> LiveRunnerRegistration:
+    return LiveRunnerRegistration(
+        orchestrator_url="https://orch.example.com/api", secret="bootstrap", runner_id="owner",
+        apps=[
+            LiveRunnerAppOptions("example/app", "https://runner.example.com/first", id="first"),
+            LiveRunnerAppOptions("example/app", "https://runner.example.com/second"),
+        ],
+        **kwargs,
+    )
+
+
+def _snapshot_response(channel: str = "o2r", **overrides) -> dict:
+    return {
+        "runner_id": "owner", "heartbeat_secret": "heartbeat-token", "heartbeat_interval": "1h",
+        "apps": [{"id": "first"}, {"id": "second"}],
+        "o2r": {
+            "name": "o2r", "channel_name": channel,
+            "url": f"https://orch.example.com/trickle/{channel}", "mime_type": "application/json",
+        },
+        **overrides,
+    }
+
+
+class TestLiveRunnerAppSnapshots:
+    @pytest.fixture
+    def post_json(self):
+        with mock.patch.object(live_runner, "post_json", new_callable=mock.AsyncMock) as post:
+            yield post
+
+    @pytest.fixture
+    def post_empty(self):
+        with mock.patch.object(live_runner, "_post_empty", new_callable=mock.AsyncMock) as post:
+            yield post
+
+    async def test_register_sends_full_snapshot_and_keeps_assigned_ids(self, post_json, post_empty) -> None:
+        apps = [
+            LiveRunnerAppOptions(
+                "example/repeated", "https://runner.example.com/first", id=" first ", version="app-v1",
+                metadata='{"tier":"warm"}', proxy=True, capacity=2, gpu=LiveRunnerGPU(name="First GPU"),
+                price_info=LiveRunnerPriceInfo(12, " USD ", " HOUR "),
+            ),
+            LiveRunnerAppOptions(
+                "example/repeated", "https://runner.example.com/second", version="app-v2", mode="single-shot",
+                price_info=LiveRunnerPriceInfo(3, "usd", "fixed"),
+            ),
+        ]
+        post_json.side_effect = [
+            _snapshot_response(o2r=None, orchestrator="https://orch.example.com/runner-base"),
+            _snapshot_response(o2r=None, apps=[{"id": "first"}, {"id": "second"}, {"id": "draining"}]),
+        ]
+        with (
+            mock.patch.object(live_runner, "distribution_version", return_value="2.3.4"),
+            mock.patch.object(live_runner, "detect_process_gpu", return_value=LiveRunnerGPU(name="Detected")) as detect,
+        ):
+            reg = await register_runner("https://orch.example.com/api", secret="bootstrap", apps=apps)
+            async with reg:
+                assert reg.app_ids == ("first", "second")
+                apps.clear()
+                await reg._send_heartbeat()
+                assert reg.app_ids == ("first", "second")
+
+        detect.assert_called_once_with()
+        first, second = post_json.await_args_list
+        assert first.args == ("https://orch.example.com/api/runners/heartbeat", {
+            "version": "2.3.4",
+            "apps": [
+                {
+                    "id": "first", "app": "example/repeated", "version": "app-v1",
+                    "runner_url": "https://runner.example.com/first", "mode": "persistent",
+                    "status": "ready", "capacity": 2, "proxy": True, "session_ids": [],
+                    "metadata": '{"tier":"warm"}', "gpu": {"name": "First GPU"},
+                    "price_info": {"price": 12, "currency": "usd", "unit": "hour"},
+                },
+                {
+                    "app": "example/repeated", "version": "app-v2",
+                    "runner_url": "https://runner.example.com/second", "mode": "single-shot",
+                    "status": "ready", "capacity": 1, "session_ids": [], "gpu": {"name": "Detected"},
+                    "price_info": {"price": 3, "currency": "usd", "unit": "fixed"},
+                },
+            ],
+        })
+        assert first.kwargs["headers"] == {"Authorization": "bootstrap"}
+        assert second.args == ("https://orch.example.com/runner-base/runners/heartbeat", {
+            "runner_id": "owner", "version": "2.3.4",
+            "apps": [first.args[1]["apps"][0], {**first.args[1]["apps"][1], "id": "second"}],
+        })
+        assert second.kwargs["headers"] == {"Authorization": "heartbeat-token"}
+        post_empty.assert_awaited_once_with(
+            "https://orch.example.com/runner-base/runners/owner/unregister",
+            headers={"Authorization": "heartbeat-token"}, timeout=5.0,
+        )
+
+    @pytest.mark.parametrize(("ids", "scalar", "error"), [
+        ([], {}, "at least one app"),
+        (["invalid/id"], {}, "Invalid live runner app ID"),
+        (["same", " same "], {}, "duplicate app IDs"),
+        (["valid"], {"app": "scalar"}, "Configure app settings in apps"),
+        (["valid"], {"price": 3}, "Configure app settings in apps"),
+        (["valid"], {"gpu": LiveRunnerGPU()}, "Configure app settings in apps"),
+    ])
+    async def test_invalid_options_fail_before_gpu_detection_or_http(self, ids, scalar, error, post_json) -> None:
+        with (
+            mock.patch.object(live_runner, "detect_process_gpu") as detect,
+            pytest.raises(ValueError, match=error),
+        ):
+            await register_runner(
+                "https://orch.example.com", secret="bootstrap",
+                apps=[LiveRunnerAppOptions("example/app", "https://runner.example.com", id=app_id) for app_id in ids],
+                **scalar,
+            )
+        detect.assert_not_called()
+        post_json.assert_not_called()
+
+    @pytest.mark.parametrize(("response", "error"), [
+        ({"apps": None}, "missing apps"),
+        ({"apps": [{"id": "first"}]}, "missing apps"),
+        ({"apps": [{"id": "first"}, {}]}, "invalid app ID"),
+        ({"apps": [{"id": "first"}, {"id": "second"}, {"id": "second"}]}, "duplicate app IDs"),
+        ({"apps": [{"id": "second"}, {"id": "first"}]}, "changed app ID"),
+        ({"runner_id": "changed"}, "changed runner_id"),
+    ])
+    async def test_malformed_heartbeat_does_not_apply_partial_state(self, response, error, post_json) -> None:
+        reg = _snapshot_registration(unregister_on_close=False)
+        post_json.side_effect = [
+            _snapshot_response(o2r=None),
+            _snapshot_response(heartbeat_secret="changed", orchestrator="https://other.example.com",
+                               heartbeat_interval="1ms", **response),
+        ]
+        with mock.patch.object(live_runner, "ChannelReader") as reader:
+            async with await reg.start():
+                with pytest.raises(LivepeerGatewayError, match=error):
+                    await reg._send_heartbeat()
+                assert reg.app_ids == ("first", "second")
+                assert reg.runner_id == "owner"
+                assert reg.orchestrator_url == "https://orch.example.com/api"
+                assert reg.heartbeat_interval_s == 3600
+                assert reg._heartbeat_secret == "heartbeat-token"
+        reader.assert_not_called()
+
+    async def test_events_and_cached_stop_tokens_are_app_scoped(self, post_json, post_empty) -> None:
+        reserve, release = mock.Mock(), mock.Mock()
+        reg = _snapshot_registration(
+            unregister_on_close=False, on_session_reserve=reserve, on_session_release=release,
+        )
+        post_json.return_value = _snapshot_response(o2r=None)
+        post_empty.side_effect = [LivepeerHTTPError(503, "url", "retry"), None]
+        async with await reg.start():
+            for app_id in ("second", "first", "unknown", ""):
+                await reg._handle_o2r_message({
+                    "event": "reserved", "app_id": app_id, "session": "shared/session", "session_token": app_id,
+                })
+            await reg._handle_o2r_message({"event": "reserved", "app_id": "first", "session": "later"})
+            assert [call.args[0].app_id for call in reserve.call_args_list] == ["second", "first", "first"]
+            assert reg.active_session_ids == ("shared/session", "later", "shared/session")
+            assert reg.active_session_ids_for("first") == ("shared/session", "later")
+            assert reg.active_session_ids_for("second") == ("shared/session",)
+
+            with pytest.raises(LivepeerGatewayError, match="requires app_id"):
+                await reg.stop_session("shared/session")
+            with pytest.raises(LivepeerHTTPError):
+                await reg.stop_session("shared/session", app_id="second")
+            assert reg.active_session_ids_for("second") == ("shared/session",)
+            await reg.stop_session("shared/session", app_id="second")
+            assert post_empty.await_args_list == [mock.call(
+                "https://orch.example.com/api/runner/second/session/shared%2Fsession/stop",
+                headers={"Livepeer-Session-Token": "second"}, timeout=5.0,
+            )] * 2
+            assert reg.active_session_ids_for("second") == ()
+            assert reg.active_session_ids_for("first") == ("shared/session", "later")
+            for app_id in ("unknown", "first"):
+                await reg._handle_o2r_message({"event": "released", "app_id": app_id, "session": "shared/session"})
+            assert reg.active_session_ids == ("later",)
+            assert release.call_args.args[0].app_id == "first"
+            release.assert_called_once()
+
+    async def test_session_operations_use_app_routes_and_control_headers(self, post_json) -> None:
+        reg = _snapshot_registration()
+        request = SimpleNamespace(headers={
+            "Livepeer-Runner-Route": "second", "Livepeer-Session-Id": "sid/1", "Livepeer-Session-Token": "token",
+        })
+        channel = {"name": "data", "mime_type": "application/json"}
+        post_json.side_effect = [
+            {"channels": []}, {"channels": []}, {"proxy_id": "id", "url": "https://proxy.example.com"},
+            {"channels": []},
+        ]
+        with mock.patch.object(live_runner, "request_json", return_value={"deleted": ["data"]}) as delete:
+            await reg.create_trickle_channels(request, [channel], app_id="first")
+            await live_runner.create_trickle_channels(
+                request, [channel], orchestrator_url=reg.orchestrator_url, runner_id="legacy",
+            )
+            await reg.remove_trickle_channels("sid/1", ["data"], app_id="first", session_token="token")
+            del request.headers["Livepeer-Session-Id"]
+            request.headers["Livepeer-Session-Control"] = "https://callback.example.com/control"
+            await reg.create_proxy(request)
+            await live_runner.create_trickle_channels(
+                "sid/1", [channel], orchestrator_url=reg.orchestrator_url, runner_id="legacy", session_token="token",
+            )
+            with pytest.raises(LivepeerGatewayError, match="requires app_id"):
+                await reg.create_proxy("sid/1", session_token="token")
+
+        assert [call.args[0] for call in post_json.await_args_list] == [
+            "https://orch.example.com/api/runner/second/session/sid%2F1/channels",
+            "https://orch.example.com/api/runner/second/session/sid%2F1/channels",
+            "https://callback.example.com/control/proxy",
+            "https://orch.example.com/api/runner/legacy/session/sid%2F1/channels",
+        ]
+        assert all(call.kwargs["headers"] == {"Livepeer-Session-Token": "token"} for call in post_json.await_args_list)
+        delete.assert_awaited_once_with(
+            "https://orch.example.com/api/runner/first/session/sid%2F1/channels",
+            method="DELETE", payload={"channels": ["data"]}, headers={"Livepeer-Session-Token": "token"}, timeout=5.0,
+        )
+
+    async def test_replaced_readers_cannot_change_app_sessions_after_reconnect(self, post_json) -> None:
+        _FakeO2RReader.instances = []
+        events = []
+        reg = _snapshot_registration(unregister_on_close=False, on_session_reserve=events.append)
+        post_json.side_effect = [
+            _snapshot_response("original"),
+            _snapshot_response("replacement", heartbeat_secret=""),
+            LivepeerHTTPError(401, "url", "expired"),
+            _snapshot_response("replacement", heartbeat_secret="fresh-token"),
+        ]
+        with mock.patch.object(live_runner, "ChannelReader", _FakeO2RReader):
+            async with await reg.start():
+                original = _FakeO2RReader.instances[0]
+                await original.on_event({"event": "reserved", "app_id": "first", "session": "before"})
+                original._next_seq = 10
+                await reg._send_heartbeat()
+                replacement = _FakeO2RReader.instances[1]
+                assert replacement.start_seq == 0
+                await original.on_event({"event": "reserved", "app_id": "first", "session": "stale"})
+                await replacement.on_event({"event": "reserved", "app_id": "second", "session": "after"})
+                assert reg.active_session_ids == ("before", "after")
+                replacement._next_seq = 4
+                await reg._send_heartbeat()
+                reconnected = _FakeO2RReader.instances[2]
+                assert reconnected.events_url == replacement.events_url
+                assert reconnected.start_seq == 0
+                assert reg.active_session_ids == ()
+                await replacement.on_event({"event": "reserved", "app_id": "first", "session": "stale"})
+                await reconnected.on_event({"event": "reserved", "app_id": "second", "session": "fresh"})
+                assert reg.active_session_ids == ("fresh",)
+                assert [(event.app_id, event.session_id) for event in events] == [
+                    ("first", "before"), ("second", "after"), ("second", "fresh"),
+                ]
+
+        retry = post_json.await_args_list[-1]
+        assert retry.kwargs["headers"] == {"Authorization": "bootstrap"}
+        assert [app["id"] for app in retry.args[1]["apps"]] == ["first", "second"]
+        assert [app["session_ids"] for app in retry.args[1]["apps"]] == [["before"], ["after"]]
+
+    async def test_snapshot_reader_finishes_callback_before_resuming_same_channel(self, post_json) -> None:
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def on_reserve(event):
+            entered.set()
+            await finish.wait()
+
+        segment = mock.Mock()
+        segment.seq.return_value = 23
+        segment.close = mock.AsyncMock()
+        segment.make_reader.return_value.read = mock.AsyncMock(side_effect=[
+            b'{"event":"reserved","app_id":"first","session":"running"}', b"",
+        ])
+        subscriber = mock.MagicMock(_closing=False, _errored=False, _pending_get=None)
+        subscriber.__aenter__.return_value = subscriber
+        subscriber.next = mock.AsyncMock(side_effect=[segment, None])
+        replacement = mock.MagicMock()
+        replacement.__aenter__.return_value = replacement
+        replacement.next = mock.AsyncMock(return_value=None)
+        reg = _snapshot_registration(unregister_on_close=False, on_session_reserve=on_reserve)
+        post_json.return_value = _snapshot_response()
+        with mock.patch(
+            "livepeer_gateway.channel_reader.TrickleSubscriber", side_effect=[subscriber, replacement],
+        ) as subscribe:
+            async with await reg.start():
+                await asyncio.wait_for(entered.wait(), timeout=1)
+                reader = reg._o2r_reader
+                assert reader is not None
+                callback = reader.callback_task()
+                assert callback is not None
+                subscriber._errored = True
+                await reg._send_heartbeat()
+                assert reg._o2r_reader is reader and not callback.cancelling()
+
+                finish.set()
+                await asyncio.wait_for(callback, timeout=1)
+                await reg._send_heartbeat()
+                restarted_reader = reg._o2r_reader
+                assert restarted_reader is not None and restarted_reader is not reader
+                await restarted_reader.wait_callback(timeout=1)
+                assert subscribe.call_args.kwargs["start_seq"] == 24
+
+    @pytest.mark.parametrize("fail", [False, True], ids=["registered", "response-lost"])
+    async def test_concurrent_start_and_close_register_at_most_once(self, fail, post_json, post_empty) -> None:
+        posted, release = asyncio.Event(), asyncio.Event()
+        reg = _snapshot_registration()
+
+        async def heartbeat(*args, **kwargs):
+            posted.set()
+            await release.wait()
+            if fail:
+                raise TimeoutError("heartbeat response lost")
+            return _snapshot_response(o2r=None)
+
+        post_json.side_effect = heartbeat
+        first = asyncio.create_task(reg.start())
+        await asyncio.wait_for(posted.wait(), timeout=1)
+        second = asyncio.create_task(reg.start())
+        close = asyncio.create_task(reg.close())
+        await asyncio.sleep(0)
+        assert not close.done()
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, close, return_exceptions=True), timeout=1)
+        await reg.close()
+        post_json.assert_awaited_once()
+        if fail:
+            assert isinstance(results[0], TimeoutError)
+            assert isinstance(results[1], LivepeerGatewayError) and "startup already attempted" in str(results[1])
+            assert results[2] is None
+            post_empty.assert_not_awaited()
+        else:
+            assert results == [reg, reg, None]
+            post_empty.assert_awaited_once()
+
+    async def test_close_cancels_a_stalled_periodic_heartbeat(self, post_json, post_empty) -> None:
+        post_started, post_cancelled = asyncio.Event(), asyncio.Event()
+        reg = _snapshot_registration(timeout=0, heartbeat_interval_s=0.001)
+
+        async def heartbeat(url, payload, *, headers, timeout):
+            if headers["Authorization"] == "bootstrap":
+                return _snapshot_response(o2r=None)
+            post_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                post_cancelled.set()
+
+        post_json.side_effect = heartbeat
+        await reg.start()
+        await asyncio.wait_for(post_started.wait(), timeout=1)
+        await asyncio.wait_for(reg.close(), timeout=1)
+        assert post_cancelled.is_set()
+        post_empty.assert_awaited_once_with(
+            "https://orch.example.com/api/runners/owner/unregister",
+            headers={"Authorization": "heartbeat-token"}, timeout=0,
+        )
 
 
 class TestLiveRunnerGPU:

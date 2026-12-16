@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
+from importlib.metadata import PackageNotFoundError, version as distribution_version
 from typing import (
     Any,
     Literal,
@@ -20,7 +21,7 @@ from typing import (
     cast,
     overload,
 )
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlparse, urlunparse
 
 import aiohttp
@@ -42,6 +43,7 @@ _LOG = logging.getLogger(__name__)
 _DEFAULT_HEARTBEAT_INTERVAL_S = 5.0
 _LIVE_RUNNER_PAYER_ADDRESS_HEADER = "Livepeer-Payer-Address"
 _LIVE_RUNNER_MODES = frozenset({"persistent", "single-shot"})
+_APP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _RUNNER_PAYMENT_TYPES_BY_UNIT = {
     "hour": "live",
     "seconds": "live",
@@ -85,6 +87,7 @@ class LiveRunnerSessionEvent:
     timestamp: str | None
     raw: dict[str, Any]
     session_token: str = ""
+    app_id: str = ""
 
 
 LiveRunnerSessionCallback = Callable[[LiveRunnerSessionEvent], None | Awaitable[None]]
@@ -273,15 +276,77 @@ class LiveRunnerPriceInfo:
         }
 
 
+@dataclass(frozen=True)
+class LiveRunnerAppOptions:
+    """Configure an app registered by a live runner."""
+
+    app: str
+    runner_url: str
+    id: str = ""
+    version: str = ""
+    metadata: str = ""
+    mode: str = "persistent"
+    proxy: bool = False
+    capacity: int = 1
+    status: str = "ready"
+    gpu: LiveRunnerGPU | None = None
+    price_info: LiveRunnerPriceInfo = LiveRunnerPriceInfo(0)
+
+    def _payload(self, session_ids: Iterable[str]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "runner_url": self.runner_url,
+            "app": self.app,
+            "mode": self.mode,
+            "capacity": self.capacity,
+            "price_info": self.price_info.to_json(),
+            "session_ids": list(session_ids),
+        }
+        for key in ("id", "version", "metadata", "status"):
+            if value := getattr(self, key):
+                payload[key] = value
+        if self.proxy:
+            payload["proxy"] = True
+        if self.gpu is not None and (gpu := self.gpu.to_json()):
+            payload["gpu"] = gpu
+        return payload
+
+
+def _normalize_app_options(options: LiveRunnerAppOptions) -> LiveRunnerAppOptions:
+    if not isinstance(options, LiveRunnerAppOptions):
+        raise TypeError("apps must contain LiveRunnerAppOptions")
+    if not isinstance(options.id, str):
+        raise ValueError("Live runner app ID must be a string")
+    app_id = options.id.strip()
+    if app_id and not _APP_ID_RE.fullmatch(app_id):
+        raise ValueError(f"Invalid live runner app ID {app_id!r}")
+    app = options.app.strip()
+    if not app:
+        raise ValueError("Live runner app name is required")
+    runner_url = options.runner_url.strip()
+    parsed = urlparse(runner_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Live runner app runner_url must be an absolute HTTP(S) URL")
+    return replace(
+        options,
+        id=app_id,
+        app=app,
+        runner_url=runner_url,
+        mode=_normalize_runner_mode(options.mode),
+        status=options.status or "ready",
+        capacity=max(1, options.capacity),
+    )
+
+
 class LiveRunnerRegistration:
     def __init__(
         self,
         *,
         orchestrator_url: str,
         secret: str,
-        runner_url: str,
-        app: str,
-        price_info: LiveRunnerPriceInfo,
+        runner_url: str | None = None,
+        app: str | None = None,
+        price_info: LiveRunnerPriceInfo | None = None,
+        apps: Sequence[LiveRunnerAppOptions] | None = None,
         runner_id: str = "",
         mode: str = "persistent",
         proxy: bool = False,
@@ -303,44 +368,94 @@ class LiveRunnerRegistration:
 
         self._bootstrap_secret = secret
         self._heartbeat_secret: str | None = None
-        self._runner_url = runner_url
-        self._app = app
-        self._mode = _normalize_runner_mode(mode)
-        self._proxy = proxy
-        self._price_info = price_info
-        self._version = version
-        self._metadata = metadata
-        self._status = status
-        self._capacity = capacity
-        self._gpu = gpu
+        self._use_app_snapshot = apps is not None
+        self._sdk_version = ""
+        self._apps: tuple[LiveRunnerAppOptions, ...]
+        if apps is None:
+            if runner_url is None or app is None or price_info is None:
+                raise TypeError("Single-app registration requires runner_url, app, and price_info")
+            self._apps = (LiveRunnerAppOptions(
+                app, runner_url, price_info=price_info, mode=_normalize_runner_mode(mode),
+                proxy=proxy, version=version, metadata=metadata, status=status, capacity=capacity, gpu=gpu,
+            ),)
+        else:
+            if (
+                runner_url is not None or app is not None or price_info is not None
+                or mode != "persistent" or proxy or version or metadata
+                or status != "ready" or capacity != 1 or gpu is not None
+            ):
+                raise ValueError("Configure app settings in apps when registering an app snapshot")
+            self.runner_id = runner_id.strip()
+            self._apps = tuple(_normalize_app_options(options) for options in apps)
+            if not self._apps:
+                raise ValueError("Live runner registration requires at least one app")
+            ids = [options.id for options in self._apps if options.id]
+            if len(set(ids)) != len(ids):
+                raise ValueError("Live runner registration contains duplicate app IDs")
+            with contextlib.suppress(PackageNotFoundError):
+                self._sdk_version = distribution_version("livepeer-gateway")
+
         self._timeout = timeout
         self._heartbeat_interval_override = heartbeat_interval_s
         self._unregister_on_close = unregister_on_close
         self._on_session_reserve = on_session_reserve
         self._on_session_release = on_session_release
         self._active_sessions: dict[str, str] = {}
+        self._app_sessions: dict[str, dict[str, str]] = {}
         self.o2r_channel: LiveRunnerTrickleChannel | None = None
         self._o2r_reader: ChannelReader | None = None
         self._closed = False
+        self._startup_lock = asyncio.Lock()
+        self._start_attempted = False
         self._task: asyncio.Task[None] | None = None
-        self._o2r_task: asyncio.Task[None] | None = None
-        self._retired_o2r_tasks: set[asyncio.Task[None]] = set()
 
     async def start(self) -> LiveRunnerRegistration:
-        await self._send_heartbeat()
-        self._task = asyncio.create_task(self._heartbeat_loop())
+        async with self._startup_lock:
+            if self._closed:
+                raise LivepeerGatewayError("Live runner registration is closed")
+            if self._task is None:
+                if self._use_app_snapshot and self._start_attempted:
+                    raise LivepeerGatewayError("Live runner snapshot startup already attempted")
+                self._start_attempted = True
+                await self._send_heartbeat()
+                self._task = asyncio.create_task(self._heartbeat_loop())
         return self
 
     @property
+    def app_ids(self) -> tuple[str, ...]:
+        """App route IDs in configuration order. Unassigned IDs are empty strings."""
+        if self._use_app_snapshot:
+            return tuple(options.id for options in self._apps)
+        return (self.runner_id,)
+
+    @property
     def active_session_ids(self) -> tuple[str, ...]:
+        if self._use_app_snapshot:
+            return tuple(session_id for sessions in self._app_sessions.values() for session_id in sessions)
         return tuple(self._active_sessions)
 
+    def active_session_ids_for(self, app_id: str) -> tuple[str, ...]:
+        """Return active session IDs for the given app route."""
+        sessions = self._sessions_for_app(app_id.strip())
+        return tuple(sessions) if sessions is not None else ()
+
+    def _sessions_for_app(self, app_id: str) -> dict[str, str] | None:
+        if self._use_app_snapshot:
+            return self._app_sessions.get(app_id)
+        return self._active_sessions if app_id == self.runner_id else None
+
     async def close(self) -> None:
-        self._closed = True
-        o2r_reader = self._o2r_reader
-        self._o2r_reader = None
-        self._o2r_task = None
-        if o2r_reader is not None:
+        async with self._startup_lock:
+            if self._closed:
+                return
+            self._closed = True
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+        o2r_reader, self._o2r_reader = self._o2r_reader, None
+        if o2r_reader is not None and o2r_reader.callback_task() is not asyncio.current_task():
             try:
                 await o2r_reader.close(wait_callback=False)
             except asyncio.CancelledError:
@@ -348,10 +463,7 @@ class LiveRunnerRegistration:
             except Exception:
                 _LOG.exception("Live runner O2R reader failed during shutdown")
 
-        task = self._task
-        self._task = None
-        if task is not None and not task.done():
-            task.cancel()
+        if task is not None:
             try:
                 await task
             except asyncio.CancelledError:
@@ -379,22 +491,26 @@ class LiveRunnerRegistration:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.close()
 
-    async def stop_session(self, session_id: str) -> None:
-        """Stop a reserved session using its cached token."""
+    async def stop_session(self, session_id: str, *, app_id: str = "") -> None:
+        """Stop a reserved session using its cached token. Snapshots require app_id."""
+        app_id = app_id.strip() or self._scalar_route
+        if self._use_app_snapshot and not app_id:
+            raise LivepeerGatewayError("Live runner session stop requires app_id")
         session_id = session_id.strip()
-        token = self._active_sessions.get(session_id)
+        sessions = self._sessions_for_app(app_id)
+        token = sessions.get(session_id) if sessions is not None else None
         if not token:
             raise LivepeerGatewayError(f"Live runner session {session_id!r} has no session token")
-        await _post_empty(
-            _join_endpoint(
-                self.orchestrator_url,
-                f"/runner/{quote(self.runner_id, safe='')}/session/{quote(session_id, safe='')}/stop",
-            ),
-            headers={"Livepeer-Session-Token": token},
-            timeout=self._timeout,
+        endpoint, headers = _session_request(
+            session_id, self.orchestrator_url, "stop", app_id=app_id, session_token=token,
         )
-        if self._active_sessions.get(session_id) == token:
-            self._release_session_id(session_id)
+        await _post_empty(endpoint, headers=headers, timeout=self._timeout)
+        if sessions is not None and sessions.get(session_id) == token:
+            del sessions[session_id]
+
+    @property
+    def _scalar_route(self) -> str:
+        return "" if self._use_app_snapshot else self.runner_id
 
     async def create_trickle_channels(
         self,
@@ -402,18 +518,14 @@ class LiveRunnerRegistration:
         channels: list[LiveRunnerTrickleChannelRequest],
         *,
         session_token: str = "",
+        app_id: str = "",
     ) -> list[LiveRunnerTrickleChannel]:
-        """Create channels for a live runner app session.
-
-        This is intended for apps running behind the orchestrator's live-runner
-        proxy, not end-user clients. Apps should normally pass the incoming
-        request so the orchestrator-provided session headers are used.
-        """
+        """Create channels from an incoming request or a session ID and app route."""
         return await create_trickle_channels(
             session,
             channels,
             orchestrator_url=self.orchestrator_url,
-            runner_id=self.runner_id,
+            app_id=app_id.strip() or self._scalar_route,
             session_token=session_token,
             timeout=self._timeout,
         )
@@ -424,18 +536,14 @@ class LiveRunnerRegistration:
         channels: list[str],
         *,
         session_token: str = "",
+        app_id: str = "",
     ) -> list[str]:
-        """Remove channels for a live runner app session.
-
-        This is intended for apps running behind the orchestrator's live-runner
-        proxy, not end-user clients. Apps should normally pass the incoming
-        request so the orchestrator-provided session headers are used.
-        """
+        """Remove channels from an incoming request or a session ID and app route."""
         return await remove_trickle_channels(
             session,
             channels,
             orchestrator_url=self.orchestrator_url,
-            runner_id=self.runner_id,
+            app_id=app_id.strip() or self._scalar_route,
             session_token=session_token,
             timeout=self._timeout,
         )
@@ -446,41 +554,30 @@ class LiveRunnerRegistration:
         target_url: str | None = None,
         *,
         session_token: str = "",
+        app_id: str = "",
         timeout: float | None = None,
     ) -> LiveRunnerProxy:
-        """Create a public proxy URL for a live runner app session or target."""
+        """Create a public proxy URL. Pass app_id with a snapshot app's session ID."""
         return await create_proxy(
             session,
             target_url,
             orchestrator_url=self.orchestrator_url,
-            runner_id=self.runner_id,
+            app_id=app_id.strip() or self._scalar_route,
             session_token=session_token,
             timeout=self._timeout if timeout is None else timeout,
         )
 
     def _payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "runner_url": self._runner_url,
-            "app": self._app,
-            "mode": self._mode,
-            "capacity": self._capacity,
-            "price_info": self._price_info.to_json(),
-            "session_ids": list(self.active_session_ids),
-        }
+        if self._use_app_snapshot:
+            payload: dict[str, Any] = {
+                "apps": [app._payload(self._app_sessions.get(app.id, ())) for app in self._apps],
+            }
+            if self._sdk_version:
+                payload["version"] = self._sdk_version
+        else:
+            payload = self._apps[0]._payload(self._active_sessions)
         if self.runner_id:
             payload["runner_id"] = self.runner_id
-        if self._proxy:
-            payload["proxy"] = True
-        if self._version:
-            payload["version"] = self._version
-        if self._metadata:
-            payload["metadata"] = self._metadata
-        if self._status:
-            payload["status"] = self._status
-        if self._gpu is not None:
-            gpu = self._gpu.to_json()
-            if gpu:
-                payload["gpu"] = gpu
         return payload
 
     async def _heartbeat_loop(self) -> None:
@@ -517,11 +614,29 @@ class LiveRunnerRegistration:
         runner_id = data.get("runner_id")
         if not isinstance(runner_id, str) or not runner_id.strip():
             raise LivepeerGatewayError("Live runner heartbeat response missing runner_id")
-        self.runner_id = runner_id.strip()
-
+        runner_id = runner_id.strip()
+        if self._use_app_snapshot and self.runner_id and runner_id != self.runner_id:
+            raise LivepeerGatewayError("Live runner heartbeat response changed runner_id")
+        app_ids = self._heartbeat_app_ids(data.get("apps")) if self._use_app_snapshot else ()
         orchestrator = data.get("orchestrator")
-        if isinstance(orchestrator, str) and orchestrator.strip():
-            self.orchestrator_url = _normalize_http_base(orchestrator)
+        orchestrator_url = (
+            _normalize_http_base(orchestrator)
+            if isinstance(orchestrator, str) and orchestrator.strip()
+            else self.orchestrator_url
+        )
+        heartbeat_secret = data.get("heartbeat_secret")
+        heartbeat_secret = heartbeat_secret.strip() if isinstance(heartbeat_secret, str) else ""
+        if is_initial_heartbeat and not heartbeat_secret:
+            raise LivepeerGatewayError("Live runner heartbeat response missing heartbeat_secret")
+
+        self.runner_id = runner_id
+        self.orchestrator_url = orchestrator_url
+        if app_ids and is_initial_heartbeat:
+            self._apps = tuple(
+                replace(app, id=app_id) for app, app_id in zip(self._apps, app_ids, strict=True)
+            )
+            self._app_sessions = {app_id: {} for app_id in app_ids}
+            self._retire_o2r()
         if is_initial_heartbeat:
             if self.orchestrator_url != request_orchestrator_url:
                 _LOG.info(
@@ -542,14 +657,28 @@ class LiveRunnerRegistration:
             )
         self.heartbeat_ttl_s = _parse_go_duration_s(data.get("heartbeat_ttl"), default=None)
 
-        heartbeat_secret = data.get("heartbeat_secret")
-        if isinstance(heartbeat_secret, str) and heartbeat_secret.strip():
-            self._heartbeat_secret = heartbeat_secret.strip()
-        elif is_initial_heartbeat:
-            raise LivepeerGatewayError("Live runner heartbeat response missing heartbeat_secret")
+        if heartbeat_secret:
+            self._heartbeat_secret = heartbeat_secret
 
-        if is_initial_heartbeat:
+        if is_initial_heartbeat or self._use_app_snapshot:
             self._start_o2r(data.get("o2r"))
+
+    def _heartbeat_app_ids(self, value: object) -> list[str]:
+        if not isinstance(value, list) or len(value) < len(self._apps):
+            raise LivepeerGatewayError("Live runner heartbeat response missing apps")
+        ids: list[str] = []
+        for entry in value:
+            app_id = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(app_id, str) or not _APP_ID_RE.fullmatch(app_id):
+                raise LivepeerGatewayError("Live runner heartbeat response contains an invalid app ID")
+            ids.append(app_id)
+        if len(set(ids)) != len(ids):
+            raise LivepeerGatewayError("Live runner heartbeat response contains duplicate app IDs")
+        configured_ids = ids[:len(self._apps)]
+        for options, app_id in zip(self._apps, configured_ids, strict=True):
+            if options.id and options.id != app_id:
+                raise LivepeerGatewayError(f"Live runner heartbeat response changed app ID {options.id!r}")
+        return configured_ids
 
     async def _post_heartbeat(self, auth: str) -> dict[str, Any]:
         return await post_json(
@@ -570,21 +699,42 @@ class LiveRunnerRegistration:
         url = channel.get("url", "").strip()
         if not url:
             return
-        self.o2r_channel = channel
-        if (old_reader := self._o2r_reader) and (old_task := self._o2r_task) and not old_task.done():
-            if (sub := old_reader._subscriber) is None or not sub._closing:
-                ended = sub and (sub._errored or sub._pending_get and "Lp-Trickle-Closed" in sub._pending_get.headers)
-                if not ended and old_reader.events_url.rstrip("/") == url.rstrip("/"):
+        start_seq = 0
+        if (old_reader := self._o2r_reader) and old_reader.events_url.rstrip("/") == url.rstrip("/"):
+            if (old_task := old_reader.callback_task()) and not old_task.done():
+                if self._use_app_snapshot:
+                    # Prefetch can fail while an application callback is still running.
+                    self.o2r_channel = channel
                     return
-                old_task.cancel()
-            self._retired_o2r_tasks.add(old_task)
-            old_task.add_done_callback(self._retired_o2r_tasks.discard)
-        reader = ChannelReader(url, start_seq=0, on_event=self._handle_o2r_message)
+                if (sub := old_reader._subscriber) is None or not sub._closing:
+                    ended = sub and (sub._errored or sub._pending_get and "Lp-Trickle-Closed" in sub._pending_get.headers)
+                    if not ended:
+                        self.o2r_channel = channel
+                        return
+            if self._use_app_snapshot:
+                start_seq = old_reader._next_seq
+
+        self._retire_o2r()
+
+        async def on_event(message: dict[str, Any]) -> None:
+            if self._o2r_reader is reader:
+                await self._handle_o2r_message(message)
+            if self._o2r_reader is not reader and reader.callback_task() is asyncio.current_task():
+                raise asyncio.CancelledError
+
+        reader = ChannelReader(url, start_seq=start_seq, on_event=on_event)
+        self.o2r_channel = channel
         self._o2r_reader = reader
-        self._o2r_task = reader.callback_task()
+
+    def _retire_o2r(self) -> None:
+        reader, self._o2r_reader = self._o2r_reader, None
+        self.o2r_channel = None
+        if reader is not None and (task := reader.callback_task()) and not task.done():
+            if reader._subscriber is None or not reader._subscriber._closing:
+                task.cancel()
 
     async def _handle_o2r_message(self, message: dict[str, Any]) -> None:
-        if message.get("keep") == "alive":
+        if self._closed or message.get("keep") == "alive":
             return
 
         event = message.get("event")
@@ -595,14 +745,24 @@ class LiveRunnerRegistration:
 
         session_id = session_id.strip()
         typed_event = cast(Literal["reserved", "released"], event)
+        app_id = message.get("app_id")
+        app_id = app_id.strip() if isinstance(app_id, str) else ""
+        if self._use_app_snapshot:
+            sessions = self._app_sessions.get(app_id)
+            if sessions is None:
+                _LOG.warning("Ignoring live runner O2R message for unknown app ID %r", app_id)
+                return
+        else:
+            app_id = app_id or self.runner_id
+            sessions = self._active_sessions
         session_token = ""
         if typed_event == "reserved":
             token = message.get("session_token")
             session_token = token.strip() if isinstance(token, str) else ""
-            if session_token or session_id not in self._active_sessions:
-                self._active_sessions[session_id] = session_token
-        else:
-            self._release_session_id(session_id)
+            if session_token or session_id not in sessions:
+                sessions[session_id] = session_token
+        elif sessions.pop(session_id, None) is None:
+            _LOG.debug("Live runner session %s was already released", session_id)
 
         timestamp = message.get("timestamp")
         callback = self._on_session_reserve if typed_event == "reserved" else self._on_session_release
@@ -615,6 +775,7 @@ class LiveRunnerRegistration:
             timestamp=timestamp if isinstance(timestamp, str) else None,
             raw=message,
             session_token=session_token,
+            app_id=app_id,
         )
         try:
             result = callback(session_event)
@@ -622,20 +783,15 @@ class LiveRunnerRegistration:
                 await result
         except Exception:
             _LOG.exception("Live runner %s callback failed for session %s", typed_event, session_id)
-        if asyncio.current_task() in self._retired_o2r_tasks:
-            raise asyncio.CancelledError
-
-    def _release_session_id(self, session_id: str) -> None:
-        if self._active_sessions.pop(session_id, None) is None:
-            _LOG.debug("Live runner session %s was already released", session_id)
 
 
 async def register_runner(
     orchestrator_url: str,
     *,
     secret: str,
-    runner_url: str,
-    app: str,
+    runner_url: str | None = None,
+    app: str | None = None,
+    apps: Sequence[LiveRunnerAppOptions] | None = None,
     price: int | float | str = 0,
     currency: str = "usd",
     unit: str = "hour",
@@ -654,15 +810,19 @@ async def register_runner(
     on_session_reserve: LiveRunnerSessionCallback | None = None,
     on_session_release: LiveRunnerSessionCallback | None = None,
 ) -> LiveRunnerRegistration:
-    if gpu is None and auto_detect_gpu:
-        gpu = detect_process_gpu()
-
+    """Register a runner using scalar app settings or an app snapshot."""
+    price_info = (
+        LiveRunnerPriceInfo(price, currency, unit)
+        if apps is None or (price, currency, unit) != (0, "usd", "hour")
+        else None
+    )
     registration = LiveRunnerRegistration(
         orchestrator_url=orchestrator_url,
         secret=secret,
         runner_url=runner_url,
         app=app,
-        price_info=LiveRunnerPriceInfo(price, currency, unit),
+        price_info=price_info,
+        apps=apps,
         runner_id=runner_id,
         mode=mode,
         proxy=proxy,
@@ -677,6 +837,12 @@ async def register_runner(
         on_session_reserve=on_session_reserve,
         on_session_release=on_session_release,
     )
+    if auto_detect_gpu and any(options.gpu is None for options in registration._apps):
+        if (detected_gpu := detect_process_gpu()) is not None:
+            registration._apps = tuple(
+                replace(options, gpu=detected_gpu) if options.gpu is None else options
+                for options in registration._apps
+            )
     return await registration.start()
 
 
@@ -686,22 +852,19 @@ async def create_trickle_channels(
     *,
     orchestrator_url: str = "",
     runner_id: str = "",
+    app_id: str = "",
     session_token: str = "",
     timeout: float = 5.0,
 ) -> list[LiveRunnerTrickleChannel]:
     """Create trickle channels for a live runner app session."""
-    runner, session_id, token, control_url = _resolve_session_credentials(
-        session,
+    endpoint, headers = _session_request(
+        session, orchestrator_url, "channels",
         runner_id=runner_id,
+        app_id=app_id,
         session_token=session_token,
     )
     _validate_trickle_channel_requests(channels)
-    data = await post_json(
-        _trickle_channels_endpoint(orchestrator_url, runner, session_id, control_url),
-        {"channels": channels},
-        headers={"Livepeer-Session-Token": token},
-        timeout=timeout,
-    )
+    data = await post_json(endpoint, {"channels": channels}, headers=headers, timeout=timeout)
     response_channels = data.get("channels")
     if not isinstance(response_channels, list) or not all(
         _is_trickle_channel_response(channel) for channel in response_channels
@@ -716,20 +879,22 @@ async def remove_trickle_channels(
     *,
     orchestrator_url: str = "",
     runner_id: str = "",
+    app_id: str = "",
     session_token: str = "",
     timeout: float = 5.0,
 ) -> list[str]:
     """Remove trickle channels for a live runner app session."""
-    runner, session_id, token, control_url = _resolve_session_credentials(
-        session,
+    endpoint, headers = _session_request(
+        session, orchestrator_url, "channels",
         runner_id=runner_id,
+        app_id=app_id,
         session_token=session_token,
     )
     data = await request_json(
-        _trickle_channels_endpoint(orchestrator_url, runner, session_id, control_url),
+        endpoint,
         method="DELETE",
         payload={"channels": channels},
-        headers={"Livepeer-Session-Token": token},
+        headers=headers,
         timeout=timeout,
     )
     if not isinstance(data, dict):
@@ -748,13 +913,15 @@ async def create_proxy(
     *,
     orchestrator_url: str = "",
     runner_id: str = "",
+    app_id: str = "",
     session_token: str = "",
     timeout: float = 5.0,
 ) -> LiveRunnerProxy:
     """Create a public proxy URL for a live runner app session or target."""
-    runner, session_id, token, control_url = _resolve_session_credentials(
-        session,
+    endpoint, headers = _session_request(
+        session, orchestrator_url, "proxy",
         runner_id=runner_id,
+        app_id=app_id,
         session_token=session_token,
         request_name="proxy",
     )
@@ -764,12 +931,7 @@ async def create_proxy(
             raise LivepeerGatewayError("Live runner proxy request target_url must be a string")
         if target_url.strip():
             payload["target_url"] = target_url.strip()
-    data = await post_json(
-        _session_proxy_endpoint(orchestrator_url, runner, session_id, control_url),
-        payload,
-        headers={"Livepeer-Session-Token": token},
-        timeout=timeout,
-    )
+    data = await post_json(endpoint, payload, headers=headers, timeout=timeout)
     if not isinstance(data, dict):
         raise LivepeerGatewayError(
             f"Live runner proxy create expected JSON object, got {type(data).__name__}"
@@ -1212,50 +1374,6 @@ def _join_endpoint(base_url: str, suffix: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, path, "", parsed.query, ""))
 
 
-def _trickle_channels_endpoint(
-    orchestrator_url: str,
-    runner_id: str,
-    session_id: str,
-    control_url: str = "",
-) -> str:
-    if control_url:
-        return _join_endpoint(control_url, "channels")
-    if not orchestrator_url:
-        raise LivepeerGatewayError("Live runner trickle channel request requires session_control")
-    if not runner_id:
-        raise LivepeerGatewayError("Live runner trickle channel request requires runner_id")
-    return _join_endpoint(
-        orchestrator_url,
-        (
-            f"/runner/{quote(runner_id, safe='')}"
-            f"/session/{quote(session_id, safe='')}"
-            "/channels"
-        ),
-    )
-
-
-def _session_proxy_endpoint(
-    orchestrator_url: str,
-    runner_id: str,
-    session_id: str,
-    control_url: str = "",
-) -> str:
-    if control_url:
-        return _join_endpoint(control_url, "proxy")
-    if not orchestrator_url:
-        raise LivepeerGatewayError("Live runner proxy request requires session_control")
-    if not runner_id:
-        raise LivepeerGatewayError("Live runner proxy request requires runner_id")
-    return _join_endpoint(
-        orchestrator_url,
-        (
-            f"/runner/{quote(runner_id, safe='')}"
-            f"/session/{quote(session_id, safe='')}"
-            "/proxy"
-        ),
-    )
-
-
 def _parse_go_duration_s(value: object, *, default: float | None) -> float | None:
     if not isinstance(value, str) or not value.strip():
         return default
@@ -1287,43 +1405,42 @@ def _is_invalid_authorization_error(exc: LivepeerGatewayError) -> bool:
     return isinstance(exc, LivepeerHTTPError) and exc.status_code == 401
 
 
-def _resolve_session_credentials(
+def _session_request(
     session: str | LiveRunnerSessionRequest,
+    orchestrator_url: str,
+    operation: str,
     *,
     runner_id: str = "",
+    app_id: str = "",
     session_token: str = "",
     request_name: str = "trickle channel",
-) -> tuple[str, str, str, str]:
-    runner = runner_id.strip()
-    session_id = ""
-    token = session_token.strip()
-    control_url = ""
+) -> tuple[str, dict[str, str]]:
+    get = getattr(getattr(session, "headers", None), "get", None)
 
-    if isinstance(session, str):
-        session_id = session.strip()
-    else:
-        headers = getattr(session, "headers", None)
-        if headers is not None:
-            get = getattr(headers, "get", None)
-            if callable(get):
-                runner_value = get("Livepeer-Runner-Route", "")
-                session_id_value = get("Livepeer-Session-Id", "")
-                token_value = get("Livepeer-Session-Token", "")
-                control_value = get("Livepeer-Session-Control", "")
-                if not runner and isinstance(runner_value, str):
-                    runner = runner_value.strip()
-                if isinstance(session_id_value, str):
-                    session_id = session_id_value.strip()
-                if not token and isinstance(token_value, str):
-                    token = token_value.strip()
-                if isinstance(control_value, str):
-                    control_url = control_value.strip()
+    def header(name: str) -> str:
+        value = get(name, "") if callable(get) else ""
+        return value.strip() if isinstance(value, str) else ""
 
-    if not session_id:
+    control_url = header("Livepeer-Session-Control")
+    session_id = session.strip() if isinstance(session, str) else header("Livepeer-Session-Id")
+    token = session_token.strip() or header("Livepeer-Session-Token")
+    if not session_id and not control_url:
         raise LivepeerGatewayError(f"Live runner {request_name} request requires session_id")
     if not token:
         raise LivepeerGatewayError(f"Live runner {request_name} request requires session_token")
-    return runner, session_id, token, control_url
+    headers = {"Livepeer-Session-Token": token}
+    if control_url:
+        return _join_endpoint(control_url, operation), headers
+    if not orchestrator_url:
+        raise LivepeerGatewayError("Live runner session request requires session_control")
+    route = header("Livepeer-Runner-Route") or app_id.strip() or runner_id.strip()
+    if not route:
+        raise LivepeerGatewayError("Live runner session request requires app_id or Livepeer-Runner-Route")
+    endpoint = _join_endpoint(
+        orchestrator_url,
+        f"/runner/{quote(route, safe='')}/session/{quote(session_id, safe='')}/{operation}",
+    )
+    return endpoint, headers
 
 
 def _validate_trickle_channel_requests(channels: list[LiveRunnerTrickleChannelRequest]) -> None:
