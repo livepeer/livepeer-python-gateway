@@ -130,6 +130,16 @@ def _apps(n: int, *, capacity: int = 4, prefix: str = "storyboard/fal-model-") -
     ]
 
 
+def _crash(group: Any) -> None:
+    """The process dies without unregistering: the OS releases its state-file lock, nothing else happens."""
+    fd, group._state_lock, group._state_path = group._state_lock, None, None
+    if isinstance(fd, int):
+        os.close(fd)
+    for runner in group.runners:
+        if runner._task is not None:
+            runner._task.cancel()
+
+
 async def _register(node: FakeNode, apps: list[LiveRunnerApp], **kwargs: Any):
     kwargs.setdefault("auto_detect_gpu", False)
     kwargs.setdefault("heartbeat_interval_s", 3600)
@@ -138,10 +148,50 @@ async def _register(node: FakeNode, apps: list[LiveRunnerApp], **kwargs: Any):
 
 
 class TestPlan:
-    def test_860_apps_take_two_runners_by_default_and_one_at_node_v1_0_12(self) -> None:
+    def test_860_apps_take_two_runners_by_default_and_fewer_apps_per_runner_cap_at_node_v1_0_12(self) -> None:
         apps = _apps(860)
         assert [len(b) for b in plan_runner_batches(apps)] == [512, 348]
-        assert [len(b) for b in plan_runner_batches(apps, max_apps_per_runner=1024)] == [860]
+        wide = plan_runner_batches(apps, max_apps_per_runner=1024)
+        assert len(wide) == 2 and len(wide[0]) > 512
+
+    def test_worst_case_heartbeat_on_the_wire_fits_the_budget(self) -> None:
+        # Every slot holds a 128-byte session id (a paid session's id is the caller's manifest id) and every app a
+        # 128-byte node id; the body is serialised exactly as http.post_json sends it.
+        from livepeer_gateway.http import _request_parts
+
+        apps = _apps(300, capacity=12)
+        budget = 256 * 1024
+        for batch in plan_runner_batches(apps, max_body_bytes=budget):
+            payload = {
+                "seq": 2**63, "version": "v" * 64, "runner_id": "r" * 128,
+                "apps": [a.entry(app_id="i" * 128, session_ids=["s" * 128] * a.capacity) for a in batch],
+            }
+            _, _, body = _request_parts(ORCH, payload=payload)
+            assert isinstance(body, bytes) and len(body) <= budget
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"app": ""},
+            {"capacity": 10001},
+            {"capacity": -1},
+            {"runner_url": "fal-app:8990"},
+            {"runner_url": "ftp://fal-app"},
+            {"openapi_url": "/openapi.json"},
+            {"mode": "batch"},
+            {"price_info": LiveRunnerPriceInfo("1", "usd", "720p")},
+        ],
+    )
+    def test_an_app_the_node_would_refuse_is_refused_locally(self, change: dict[str, Any]) -> None:
+        # Node v1.0.7+ answers these with the messages an older node gives every multi-app heartbeat, so one bad
+        # app must never reach it: it would be read as "node older than v1.0.7".
+        fields: dict[str, Any] = {
+            "app": "storyboard/fal-x", "runner_url": "http://fal-app:8990",
+            "price_info": LiveRunnerPriceInfo("0.1", "usd", "fixed"),
+        }
+        with pytest.raises(ValueError):
+            LiveRunnerApp(**{**fields, **change})
+        LiveRunnerApp(**{**fields, "capacity": 0})  # node reads 0 as 1
 
     def test_body_budget_splits_before_the_app_limit(self) -> None:
         apps = _apps(100, capacity=50)
@@ -287,6 +337,7 @@ class TestRestart:
         old = await _register(node, _apps(860), state_path=state)
         old_ids = {r.runner_id for r in old.runners}
         # Crash: no close(), the old runners keep counting against the 1,024-app limit.
+        _crash(old)
         restarted = await _register(node, _apps(860), state_path=state)
         assert restarted.pending == []
         assert node.app_count == 860
@@ -304,7 +355,7 @@ class TestRestart:
     async def test_stale_state_from_expired_runners_is_harmless(self, tmp_path) -> None:
         node = FakeNode()
         state = tmp_path / "state.json"
-        await _register(node, _apps(10), state_path=state)
+        _crash(await _register(node, _apps(10), state_path=state))
         node.expire_all()
         restarted = await _register(node, _apps(10), state_path=state)
         assert restarted.pending == [] and node.app_count == 10
@@ -352,3 +403,128 @@ class TestSessions:
         group = await _register(node, _apps(2))
         await group.runners[0]._handle_o2r_message({"event": "reserved", "app_id": "nope", "session": "s1"})
         assert all(h.active_session_ids == () for h in group.apps.values())
+
+
+class TestRobustness:
+    async def test_legacy_message_after_a_multi_app_runner_is_a_refusal_not_an_old_node(self) -> None:
+        node = FakeNode()
+        real = node.post_json
+
+        async def second_runner_refused(url: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if "runner_id" not in payload and node.runners:
+                raise node._fail(url, 400, "runner_url must be an absolute HTTP or HTTPS URL")
+            return await real(url, payload, **kw)
+
+        node.post_json = second_runner_refused  # type: ignore[method-assign]
+        group = await _register(node, _apps(600))
+        assert len(group.runners) == 1 and len(group.pending) == 88
+        assert "runner_url" in group.last_errors[group.pending[0]]
+
+    async def test_one_app_too_many_stays_pending_and_the_rest_register(self) -> None:
+        node = FakeNode()
+        real = node.post_json
+
+        async def refuse_first(url: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if payload["apps"][0]["app"].endswith("0000--1080p-10s"):
+                raise node._fail(url, 400, "too many apps in heartbeat")
+            return await real(url, payload, **kw)
+
+        node.post_json = refuse_first  # type: ignore[method-assign]
+        group = await _register(node, _apps(4))
+        assert group.pending == ["storyboard/fal-model-0000--1080p-10s"]
+        assert node.app_count == 3
+
+    async def test_cancelled_registration_keeps_every_app_and_adopts_the_accepted_runner(self, tmp_path) -> None:
+        import asyncio
+
+        node = FakeNode()
+        real = node.post_json
+
+        async def cancel_on_confirm(url: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            if "runner_id" in payload:
+                raise asyncio.CancelledError
+            return await real(url, payload, **kw)
+
+        node.post_json = cancel_on_confirm  # type: ignore[method-assign]
+        state = tmp_path / "state.json"
+        group = live_runner_apps.LiveRunnerAppGroup(
+            orchestrator_url=ORCH, secret=SECRET, apps=_apps(860), heartbeat_interval_s=3600, state_path=state,
+        )
+        with node.patch(), pytest.raises(asyncio.CancelledError):
+            await group.retry_pending()
+        # The node accepted the first runner before the cancel: the group adopted it, and kept every other app.
+        assert len(node.runners) == 1 and [r.runner_id for r in group.runners] == list(node.runners)
+        assert len(group.pending) == 348
+        assert [r["runner_id"] for r in json.loads(state.read_text())["runners"]] == list(node.runners)
+        node.post_json = real  # type: ignore[method-assign]
+        with node.patch():
+            await group.close()
+        assert node.runners == {}
+
+    async def test_close_during_registration_unregisters_the_runner_it_did_not_see(self) -> None:
+        node = FakeNode()
+        group = live_runner_apps.LiveRunnerAppGroup(orchestrator_url=ORCH, secret=SECRET, apps=_apps(3), heartbeat_interval_s=3600)
+        real = node.post_json
+
+        async def close_mid_start(url: str, payload: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            data = await real(url, payload, **kw)
+            if "runner_id" in payload:
+                await group.close()
+            return data
+
+        node.post_json = close_mid_start  # type: ignore[method-assign]
+        with node.patch():
+            await group.retry_pending()
+        assert node.runners == {} and len(node.unregistered) == 1
+
+    async def test_reclaim_that_fails_keeps_the_runner_for_the_next_start(self, tmp_path) -> None:
+        node = FakeNode()
+        state = tmp_path / "state.json"
+        old = await _register(node, _apps(3), state_path=state)
+        old_id = old.runners[0].runner_id
+        _crash(old)
+
+        async def unreachable(url: str, **kw: Any) -> None:
+            raise LivepeerHTTPError(502, url, "")
+
+        node.post_empty = unreachable  # type: ignore[method-assign]
+        restarted = await _register(node, _apps(3, prefix="storyboard/other-"), state_path=state)
+        saved = {r["runner_id"] for r in json.loads(state.read_text())["runners"]}
+        assert saved == {old_id, restarted.runners[0].runner_id}
+
+    async def test_second_live_process_on_the_same_state_file_leaves_the_first_alone(self, tmp_path) -> None:
+        node = FakeNode()
+        state = tmp_path / "state.json"
+        first = await _register(node, _apps(3), state_path=state)
+        second = await _register(node, _apps(3, prefix="storyboard/other-"), state_path=state)
+        assert node.unregistered == []
+        assert first.runners[0].runner_id in node.runners and second.runners[0].runner_id in node.runners
+        saved = {r["runner_id"] for r in json.loads(state.read_text())["runners"]}
+        assert saved == {first.runners[0].runner_id}
+        with node.patch():
+            await second.close()
+            await first.close()
+        assert json.loads(state.read_text())["runners"] == []
+
+    async def test_state_of_another_version_is_ignored(self, tmp_path) -> None:
+        node = FakeNode()
+        state = tmp_path / "state.json"
+        state.write_text(json.dumps({"version": 99, "runners": [{"runner_id": "x", "credential": "y"}]}))
+        group = await _register(node, _apps(2), state_path=state)
+        assert node.unregistered == [] and not group.pending
+
+    async def test_registered_again_after_expiry_confirms_at_once(self) -> None:
+        import asyncio
+
+        node = FakeNode()
+        group = await _register(node, _apps(3))
+        runner = group.runners[0]
+        node.expire_all()
+        runner.heartbeat_interval_s = 3600
+        with node.patch():
+            with mock.patch.object(asyncio, "sleep", mock.AsyncMock(side_effect=[None, asyncio.CancelledError()])):
+                with pytest.raises(asyncio.CancelledError):
+                    await runner._heartbeat_loop()
+        # One loop round: the refused heartbeat, the new registration, then its confirming heartbeat.
+        assert [auth == SECRET for _, auth, _ in node.heartbeats[-3:]] == [False, True, False]
+        assert node.runners[runner.runner_id]["seq"] is not None

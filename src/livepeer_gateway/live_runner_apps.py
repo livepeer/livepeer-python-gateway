@@ -26,10 +26,11 @@ import logging
 import os
 import signal
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .channel_reader import ChannelReader
 from .errors import LivepeerGatewayError, LivepeerHTTPError
@@ -65,10 +66,12 @@ DEFAULT_MAX_HEARTBEAT_BYTES = 768 * 1024
 # 512 works on both; pass 1024 only when every orchestrator is v1.0.12 or later.
 DEFAULT_MAX_APPS_PER_RUNNER = 512
 NODE_MAX_APPS_PER_RUNNER = 1024
-# Space kept per capacity slot for one session id in the app's `session_ids` list.
-SESSION_ID_RESERVE_BYTES = 72
+# Space kept per capacity slot for one session id in the app's `session_ids` list. A paid session's id is the
+# caller's segment manifest id, any route-safe id up to 128 bytes (registry.go validRouteID), so the worst case
+# is 128 bytes, two quotes and the ", " separator.
+SESSION_ID_RESERVE_BYTES = 128 + 4
 # Node app ids are at most 128 bytes (validRouteID).
-_APP_ID_RESERVE_BYTES = len(',"id":""') + 128
+_APP_ID_RESERVE_BYTES = len(', "id": ""') + 128
 _ENVELOPE_RESERVE_BYTES = 512
 _DEFAULT_TIMEOUT_S = 10.0
 
@@ -106,6 +109,9 @@ class LiveRunnerApp:
     on_session_reserve: LiveRunnerSessionCallback | None = None
     on_session_release: LiveRunnerSessionCallback | None = None
 
+    def __post_init__(self) -> None:
+        _validate_app(self)
+
     @property
     def name(self) -> str:
         return self.key or self.app
@@ -134,13 +140,44 @@ class LiveRunnerApp:
         return entry
 
 
+def _is_absolute_http_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def _validate_app(app: LiveRunnerApp) -> None:
+    """Refuse locally what livepeer/node refuses (orchestrator/registry.go validateApp).
+
+    Node v1.0.7+ answers an invalid app entry with the same messages an older node gives for the scalar app it
+    expects, so an invalid app must never reach the node: it would read as "node older than v1.0.7".
+    """
+    if not app.app:
+        raise ValueError("live runner app name is required")
+    if not 0 <= app.capacity <= 10000:
+        raise ValueError(f"app {app.name!r}: capacity must be between 0 (meaning 1) and 10000")
+    if not _is_absolute_http_url(app.runner_url):
+        raise ValueError(f"app {app.name!r}: runner_url must be an absolute HTTP or HTTPS URL")
+    if app.openapi_url and not _is_absolute_http_url(app.openapi_url):
+        raise ValueError(f"app {app.name!r}: openapi_url must be an absolute HTTP or HTTPS URL")
+    _normalize_runner_mode(app.mode)
+    unit = str(app.price_info.unit or "hour").strip().lower()
+    if unit not in ("hour", "fixed"):
+        raise ValueError(f"app {app.name!r}: price_info.unit must be hour or fixed")
+    if app.gpu is not None and app.gpu.vram_mb < 0:
+        raise ValueError(f"app {app.name!r}: GPU VRAM must be nonnegative")
+
+
 def _json_size(value: object) -> int:
-    return len(json.dumps(value, separators=(",", ":")).encode())
+    # Serialised exactly as the request body is (http._request_parts: json.dumps with its default separators).
+    return len(json.dumps(value).encode("utf-8"))
 
 
 def app_entry_budget(app: LiveRunnerApp, *, gpu: LiveRunnerGPU | None = None) -> int:
     """Worst-case bytes `app` adds to a heartbeat body: its entry, its node id and a session id per slot."""
-    return _json_size(app.entry(gpu=gpu)) + 1 + _APP_ID_RESERVE_BYTES + max(app.capacity, 1) * SESSION_ID_RESERVE_BYTES
+    return _json_size(app.entry(gpu=gpu)) + 2 + _APP_ID_RESERVE_BYTES + max(app.capacity, 1) * SESSION_ID_RESERVE_BYTES
 
 
 def plan_runner_batches(
@@ -407,13 +444,17 @@ class LiveRunnerAppsRegistration:
             if self._closed:
                 return
             try:
-                await self._send_heartbeat()
+                if await self._send_heartbeat() and not self._closed:
+                    # Registered again (the node expired or forgot the runner): node lists the apps in discovery
+                    # only after a confirming heartbeat, so send it now rather than one interval later.
+                    await self._send_heartbeat()
             except LivepeerGatewayError as exc:
                 _LOG.warning("Live runner %s heartbeat failed; retrying on next interval: %s", self.runner_id, exc)
             except Exception:
                 _LOG.warning("Live runner %s heartbeat failed; retrying on next interval", self.runner_id, exc_info=True)
 
-    async def _send_heartbeat(self) -> None:
+    async def _send_heartbeat(self) -> bool:
+        """Send one heartbeat. True when it registered the runner (first heartbeat or registered again)."""
         async with self._lock:
             initial = self._heartbeat_secret is None
             try:
@@ -430,6 +471,7 @@ class LiveRunnerAppsRegistration:
             self._apply_response(data, initial=initial)
         if initial and self._on_registered is not None:
             self._on_registered(self)
+        return initial
 
     async def _post_heartbeat(self, auth: str, *, initial: bool) -> dict[str, Any]:
         url = _join_endpoint(self.orchestrator_url, "/runners/heartbeat")
@@ -531,7 +573,7 @@ class LiveRunnerAppsRegistration:
         event = message.get("event")
         session_id = message.get("session")
         if event not in ("reserved", "released") or not isinstance(session_id, str) or not session_id.strip():
-            _LOG.debug("Ignoring live runner O2R message: %r", message)
+            _LOG.debug("Ignoring live runner O2R message: %r", {k: v for k, v in message.items() if k != "session_token"})
             return
         session_id = session_id.strip()
         app_id = message.get("app_id")
@@ -610,8 +652,7 @@ class LiveRunnerAppGroup:
         unregister_on_close: bool = True,
         state_path: str | os.PathLike[str] | None = None,
     ) -> None:
-        names = [app.name for app in apps]
-        duplicates = sorted({name for name in names if names.count(name) > 1})
+        duplicates = sorted(name for name, n in Counter(app.name for app in apps).items() if n > 1)
         if duplicates:
             raise ValueError(f"app keys must be unique: {duplicates}")
         self.orchestrator_url = _normalize_http_base(orchestrator_url)
@@ -632,6 +673,11 @@ class LiveRunnerAppGroup:
         self._closed = False
         self._signal_task: asyncio.Task[None] | None = None
         self._handles: dict[str, LiveRunnerAppHandle] = {}
+        # Runners a previous process left that could not be unregistered yet: kept in the state file.
+        self._unreclaimed: list[dict[str, Any]] = []
+        # True once the node accepted a multi-app heartbeat from this group: it is v1.0.7+ from then on.
+        self._multi_app_accepted = False
+        self._state_lock: Any = None
 
     @property
     def apps(self) -> dict[str, LiveRunnerAppHandle]:
@@ -651,80 +697,163 @@ class LiveRunnerAppGroup:
         return self
 
     async def retry_pending(self, *, raise_unsupported: bool = False) -> list[str]:
-        """Register the batches still pending, in order; returns the keys that are still pending."""
+        """Register the batches still pending, in order; returns the keys that are still pending.
+
+        No app is ever dropped: a batch that fails for any reason, or that was not tried because this call was
+        cancelled or raised, stays pending.
+        """
         if self._closed:
             return self.pending
         batches, self._pending = self._pending, []
         self.last_errors = {}
-        while batches:
-            batch = batches.pop(0)
-            runner = LiveRunnerAppsRegistration(
-                orchestrator_url=self.orchestrator_url,
-                secret=self._secret,
-                apps=batch,
-                version=self._version,
-                gpu=self._gpu,
-                timeout=self._timeout,
-                heartbeat_interval_s=self._heartbeat_interval_s,
-                unregister_on_close=self._unregister_on_close,
-                on_registered=self._on_registered,
-            )
-            try:
-                await runner.start()
-            except LiveRunnerAppsUnsupported:
-                self._pending = [batch, *batches]
-                if raise_unsupported:
-                    raise
-                return self.pending
-            except LiveRunnerTooManyApps as exc:
-                if len(batch) == 1:
-                    raise
-                half = len(batch) // 2
-                _LOG.warning("%s; splitting into runners of %d and %d apps", exc, half, len(batch) - half)
-                batches[:0] = [batch[:half], batch[half:]]
-                continue
-            except LivepeerGatewayError as exc:
-                message = _http_error_message(exc) if isinstance(exc, LivepeerHTTPError) else str(exc)
-                _LOG.warning(
-                    "Live runner with %d apps (%s .. %s) refused by %s: %s",
-                    len(batch), batch[0].name, batch[-1].name, self.orchestrator_url, message,
+        runner: LiveRunnerAppsRegistration | None = None
+        try:
+            while batches:
+                batch = batches[0]
+                runner = LiveRunnerAppsRegistration(
+                    orchestrator_url=self.orchestrator_url,
+                    secret=self._secret,
+                    apps=batch,
+                    version=self._version,
+                    gpu=self._gpu,
+                    timeout=self._timeout,
+                    heartbeat_interval_s=self._heartbeat_interval_s,
+                    unregister_on_close=self._unregister_on_close,
+                    on_registered=self._on_registered,
                 )
-                for app in batch:
-                    self.last_errors[app.name] = message
-                self._pending.append(batch)
-                # A refused runner leaves nothing registered, but it may have been created before the response
-                # was lost; it expires after the node's heartbeat TTL.
-                continue
-            if self._closed:
-                await runner.close()
-                break
-            self.runners.append(runner)
-            self._save_state()
+                try:
+                    await runner.start()
+                except LiveRunnerAppsUnsupported as exc:
+                    if not self._multi_app_accepted:
+                        if raise_unsupported:
+                            raise
+                        break
+                    # This node already took a multi-app runner from this group, so it is not too old: the
+                    # refusal is about this batch. Keep it pending like any other refusal.
+                    self._refused(batches.pop(0), str(exc))
+                    continue
+                except LiveRunnerTooManyApps as exc:
+                    batches.pop(0)
+                    if len(batch) == 1:
+                        self._refused(batch, str(exc))
+                        continue
+                    half = len(batch) // 2
+                    _LOG.warning("%s; splitting into runners of %d and %d apps", exc, half, len(batch) - half)
+                    batches[:0] = [batch[:half], batch[half:]]
+                    continue
+                except LivepeerGatewayError as exc:
+                    batches.pop(0)
+                    message = _http_error_message(exc) if isinstance(exc, LivepeerHTTPError) else str(exc)
+                    # A refused runner leaves nothing registered, but it may have been created before the response
+                    # was lost; it expires after the node's heartbeat TTL.
+                    self._refused(batch, message)
+                    continue
+                batches.pop(0)
+                started, runner = runner, None
+                if self._closed:
+                    # close() ran while this runner was registering, so it did not unregister it: do it here.
+                    await started.close()
+                    self._save_state()
+                    break
+                self.runners.append(started)
+                self._save_state()
+        finally:
+            # Cancelled or raised while `runner` was registering: if the node already accepted it, adopt it so
+            # close() unregisters it (and the state file keeps it). Every batch not registered stays pending.
+            if runner is not None and runner.registered and runner not in self.runners and batches:
+                batches.pop(0)
+                if self._closed:
+                    with contextlib.suppress(Exception):
+                        await runner.close()
+                else:
+                    self.runners.append(runner)
+            self._pending.extend(batches)
         return self.pending
+
+    def _refused(self, batch: list[LiveRunnerApp], message: str) -> None:
+        _LOG.warning(
+            "Live runner with %d apps (%s .. %s) refused by %s: %s",
+            len(batch), batch[0].name, batch[-1].name, self.orchestrator_url, message,
+        )
+        for app in batch:
+            self.last_errors[app.name] = message
+        self._pending.append(batch)
 
     async def reclaim_stale_runners(self) -> int:
         """Unregister the runners recorded in `state_path` by a process that did not unregister them.
 
         Their apps would otherwise count against the orchestrator's app limit until the heartbeat TTL expires.
         """
-        if not self._state_path:
+        if not self._state_path or not self._lock_state():
             return 0
         state = _read_state(self._state_path)
-        stale = [r for r in state.get("runners", []) if isinstance(r, dict)]
+        if state and state.get("version") != _STATE_VERSION:
+            _LOG.warning("Ignoring live runner state %s: version %r, expected %d", self._state_path, state.get("version"), _STATE_VERSION)
+            state = {}
+        stale = [
+            r for r in state.get("runners", [])
+            if isinstance(r, dict) and isinstance(r.get("runner_id"), str) and r["runner_id"]
+            and isinstance(r.get("credential"), str) and r["credential"]
+        ]
         if not stale:
+            self._unreclaimed = []
+            self._write_state([])
             return 0
         done = await asyncio.gather(*(
             unregister_runner(
-                str(r.get("orchestrator_url") or self.orchestrator_url),
-                str(r.get("runner_id") or ""),
-                str(r.get("credential") or ""),
+                str(r.get("orchestrator_url") or self.orchestrator_url), r["runner_id"], r["credential"],
                 timeout=self._timeout,
             )
-            for r in stale if r.get("runner_id") and r.get("credential")
+            for r in stale
         ))
+        # A runner that could not be unregistered now (node unreachable) stays in the state file for the next start;
+        # it expires on its own after the node's heartbeat TTL.
+        self._unreclaimed = [r for r, ok in zip(stale, done, strict=True) if not ok]
         _LOG.info("Unregistered %d of %d runners left by a previous process", sum(done), len(done))
         self._write_state([])
         return sum(done)
+
+    def _lock_state(self) -> bool:
+        """Hold an exclusive lock on the state file for this group's life; False when another process holds it.
+
+        Two live processes sharing one state file would unregister each other's runners at start and overwrite each
+        other's entries, so the second one runs without the state file instead.
+        """
+        if self._state_lock is not None or not self._state_path:
+            return self._state_lock is not None
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - not POSIX: no lock, single writer assumed
+            self._state_lock = True
+            return True
+        lock_path = self._state_path + ".lock"
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            _LOG.warning("Cannot open live runner state lock %s: %s; running without a state file", lock_path, exc)
+            self._state_path = None
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            _LOG.error(
+                "Live runner state %s is in use by another process; this group runs without it (no reclaim at start)",
+                self._state_path,
+            )
+            self._state_path = None
+            return False
+        self._state_lock = fd
+        return True
+
+    def _unlock_state(self) -> None:
+        # After the lock is released another process may own the file: never write it again.
+        self._state_path = None
+        fd, self._state_lock = self._state_lock, None
+        if isinstance(fd, int) and not isinstance(fd, bool):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     async def close(self) -> None:
         """Stop every heartbeat and unregister every runner (in parallel)."""
@@ -739,6 +868,7 @@ class LiveRunnerAppGroup:
         # Keep a runner that could not be unregistered in the state file, so the next start reclaims it.
         leftover = [runner for runner in runners if runner.registered and self._unregister_on_close]
         self._write_state([_state_entry(runner) for runner in leftover])
+        self._unlock_state()
         if leftover:
             _LOG.warning("%d live runners were not unregistered; the next start will reclaim them", len(leftover))
 
@@ -773,6 +903,7 @@ class LiveRunnerAppGroup:
         return self._handles.get(key)
 
     def _on_registered(self, runner: LiveRunnerAppsRegistration) -> None:
+        self._multi_app_accepted = True
         self._handles.update(runner.apps)
         self._save_state(runner)
 
@@ -781,12 +912,16 @@ class LiveRunnerAppGroup:
         self._write_state([_state_entry(r) for r in runners if r.registered])
 
     def _write_state(self, runners: list[dict[str, Any]]) -> None:
-        if not self._state_path:
+        if not self._state_path or not self._lock_state():
             return
+        runners = [*runners, *self._unreclaimed]
         try:
-            _write_state(self._state_path, {"version": 1, "orchestrator": self.orchestrator_url, "runners": runners})
+            _write_state(self._state_path, {"version": _STATE_VERSION, "orchestrator": self.orchestrator_url, "runners": runners})
         except OSError as exc:
             _LOG.warning("Cannot write live runner state %s: %s", self._state_path, exc)
+
+
+_STATE_VERSION = 1
 
 
 def _state_entry(runner: LiveRunnerAppsRegistration) -> dict[str, Any]:

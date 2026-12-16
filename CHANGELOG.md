@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   process left behind, so a restart is not refused "app capacity reached"
   while the old apps wait for the heartbeat TTL.
 - `LiveRunnerAppsUnsupported` when the orchestrator is older than node v1.0.7.
+  Apps the node would refuse are refused locally (`ValueError`), because node
+  v1.0.7+ answers an invalid app with the same message an older node gives.
+- The state file is locked for the group's life; a second process on the same
+  file runs without it instead of unregistering the first one's runners.
 
 ## [1.1.0] - 2026-12-10
 
