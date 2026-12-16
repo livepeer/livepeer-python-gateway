@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `register_apps()` registers many Live Runner apps through as few runners as
+  possible: each runner heartbeat carries an `apps` list (livepeer/node v1.0.7+)
+  sized under the node's 1 MiB control-body limit and its per-runner app limit
+  (512 by default; 1,024 on node v1.0.12+). Heartbeats send an increasing `seq`
+  with the runner credential, resend above the node's `seq` on a conflict, and
+  register again when the node no longer knows the runner.
+- `LiveRunnerAppGroup.close()` and `add_signal_handlers()` unregister every
+  runner; with `state_path`, the next start unregisters runners a crashed
+  process left behind, so a restart is not refused "app capacity reached"
+  while the old apps wait for the heartbeat TTL.
+- `LiveRunnerAppsUnsupported` when the orchestrator is older than node v1.0.7.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

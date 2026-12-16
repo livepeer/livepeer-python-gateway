@@ -45,6 +45,16 @@ from .live_runner import (
     remove_trickle_channels,
     stop_runner_session,
 )
+from .live_runner_apps import (
+    LiveRunnerApp,
+    LiveRunnerAppGroup,
+    LiveRunnerAppHandle,
+    LiveRunnerAppsRegistration,
+    LiveRunnerAppsUnsupported,
+    plan_runner_batches,
+    register_apps,
+    unregister_runner,
+)
 from .discovery import discover_orchestrators, discover_runners
 from .remote_signer import LivePaymentChallenge, LivePaymentSession
 from .runner_payload import RunnerPayload, StreamPayload
@@ -117,6 +127,14 @@ __all__ = [
     "create_proxy",
     "create_trickle_channels",
     "register_runner",
+    "register_apps",
+    "plan_runner_batches",
+    "unregister_runner",
+    "LiveRunnerApp",
+    "LiveRunnerAppGroup",
+    "LiveRunnerAppHandle",
+    "LiveRunnerAppsRegistration",
+    "LiveRunnerAppsUnsupported",
     "remove_trickle_channels",
     "stop_runner_session",
     "TricklePublishError",
