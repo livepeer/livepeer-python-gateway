@@ -2314,10 +2314,13 @@ class TestLiveRunnerAppSnapshots:
                 await restarted_reader.wait_callback(timeout=1)
                 assert subscribe.call_args.kwargs["start_seq"] == 24
 
-    @pytest.mark.parametrize("fail", [False, True], ids=["registered", "response-lost"])
-    async def test_concurrent_start_and_close_register_at_most_once(self, fail, post_json, post_empty) -> None:
+    @pytest.mark.parametrize(
+        ("snapshot", "fail"), [(True, False), (True, True), (False, True)],
+        ids=["snapshot-registered", "snapshot-response-lost", "scalar-response-lost"],
+    )
+    async def test_concurrent_start_and_close_register_at_most_once(self, snapshot, fail, post_json, post_empty) -> None:
         posted, release = asyncio.Event(), asyncio.Event()
-        reg = _snapshot_registration()
+        reg = _snapshot_registration() if snapshot else _registration(runner_id="owner")
 
         async def heartbeat(*args, **kwargs):
             posted.set()
@@ -2339,7 +2342,7 @@ class TestLiveRunnerAppSnapshots:
         post_json.assert_awaited_once()
         if fail:
             assert isinstance(results[0], TimeoutError)
-            assert isinstance(results[1], LivepeerGatewayError) and "startup already attempted" in str(results[1])
+            assert isinstance(results[1], LivepeerGatewayError) and "registration is closed" in str(results[1])
             assert results[2] is None
             post_empty.assert_not_awaited()
         else:

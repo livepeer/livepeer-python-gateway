@@ -415,6 +415,8 @@ class LiveRunnerRegistration:
             raise LivepeerGatewayError("Live runner registration is closed")
         async with self._startup_lock:
             if self._task is None:
+                if self._closed:
+                    raise LivepeerGatewayError("Live runner registration is closed")
                 if self._use_app_snapshot and self._start_attempted:
                     raise LivepeerGatewayError("Live runner snapshot startup already attempted")
                 self._start_attempted = True
@@ -1428,11 +1430,8 @@ def _session_request(
     route = header("Livepeer-Runner-Route") or route_id.strip()
     if not route:
         raise LivepeerGatewayError("Live runner session request requires app_id or Livepeer-Runner-Route")
-    endpoint = _join_endpoint(
-        orchestrator_url,
-        f"/runner/{quote(route, safe='')}/session/{quote(session_id, safe='')}/{operation}",
-    )
-    return endpoint, headers
+    path = f"/runner/{quote(route, safe='')}/session/{quote(session_id, safe='')}/{operation}"
+    return _join_endpoint(orchestrator_url, path), headers
 
 
 def _validate_trickle_channel_requests(channels: list[LiveRunnerTrickleChannelRequest]) -> None:
