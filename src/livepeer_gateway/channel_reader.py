@@ -239,6 +239,7 @@ class ChannelReader(_ChannelReaderCallback):
         start_callback() later from async code or use async with the reader.
         """
         self._subscriber: TrickleSubscriber | None = None
+        self._next_seq = start_seq
         self._init_callback(
             events_url,
             start_seq=start_seq,
@@ -295,7 +296,11 @@ class ChannelReader(_ChannelReaderCallback):
                     self._subscriber = subscriber
                     while (segment := await subscriber.next()) is not None:
                         payload = await _read_all(segment)
+                        # The subscriber can prefetch while this segment is still being read.
+                        seq = segment.seq()
                         if not payload.strip():
+                            if seq >= 0:
+                                self._next_seq = seq + 1
                             continue
 
                         try:
@@ -311,6 +316,8 @@ class ChannelReader(_ChannelReaderCallback):
                                 f"Trickle event must be JSON, got {type(data).__name__}"
                             )
 
+                        if seq >= 0:
+                            self._next_seq = seq + 1
                         yield data
             except LivepeerGatewayError:
                 raise

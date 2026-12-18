@@ -28,6 +28,7 @@ from .media_output import (
 from .errors import RunnerRejection
 from .live_runner import (
     LivePaymentSessionCallback,
+    LiveRunnerAppOptions,
     LiveRunnerCallResult,
     LiveRunnerCallStream,
     LiveRunnerGPU,
@@ -69,6 +70,7 @@ __all__ = [
     "ChannelWriter",
     "discover_orchestrators",
     "discover_runners",
+    "LiveRunnerAppOptions",
     "LiveRunnerCallResult",
     "LiveRunnerCallStream",
     "LiveRunnerGPU",

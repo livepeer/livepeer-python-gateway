@@ -24,12 +24,16 @@ class _FakeReader:
 
 
 class _FakeSegment:
-    def __init__(self, chunks: list[bytes]) -> None:
+    def __init__(self, chunks: list[bytes], seq: int = -1) -> None:
         self._chunks = chunks
+        self._seq = seq
         self.closed = False
 
     def make_reader(self) -> _FakeReader:
         return _FakeReader(self._chunks)
+
+    def seq(self) -> int:
+        return self._seq
 
     async def close(self) -> None:
         self.closed = True
@@ -92,6 +96,21 @@ class TestChannelReader:
         _FakeSubscriber.instances = []
         _FakeSubscriber.segments = []
         _FakeSubscriber.init_kwargs = {}
+
+    async def test_channel_cursor_advances_only_after_consuming_a_segment(self) -> None:
+        _FakeSubscriber.segments = [
+            _FakeSegment([b'{"ok":true}'], seq=5),
+            _FakeSegment([], seq=6),
+            _FakeSegment([b'{'], seq=7),
+        ]
+        reader = ChannelReader("http://example.test/events", start_seq=5)
+        with mock.patch.object(channel_reader_mod, "TrickleSubscriber", _FakeSubscriber):
+            events = reader(start_seq=5)
+            assert await anext(events) == {"ok": True}
+            assert reader._next_seq == 6
+            with pytest.raises(channel_reader_mod.LivepeerGatewayError, match="JSON decode failed"):
+                await anext(events)
+            assert reader._next_seq == 7
 
     @pytest.mark.parametrize(
         ("reader_type", "segments"),
