@@ -89,8 +89,8 @@ def _signer_material_from_json(
         ) from None
 
     metadata = data.get("metadata")
-    # HTTP field values allow tabs but no other ASCII control characters.
-    if not isinstance(metadata, str) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", metadata):
+    # HTTP headers disallow ASCII controls other than tabs, and UTF-8 cannot encode surrogates.
+    if not isinstance(metadata, str) or re.search(r"[\x00-\x08\x0a-\x1f\x7f\ud800-\udfff]", metadata):
         metadata = None
     return SignerMaterial(address=address, sig=sig, metadata=metadata)
 

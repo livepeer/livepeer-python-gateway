@@ -282,6 +282,9 @@ class TestLivePaymentSession:
             ("\n", None),
             ("\0", None),
             ("\x7f", None),
+            ("\ud800", None),
+            ("\udfff", None),
+            ("future=\U00010000", "future=\U00010000"),
         ],
     )
     async def test_get_signer_info_caches_result(
