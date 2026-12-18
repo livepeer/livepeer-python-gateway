@@ -270,25 +270,28 @@ class TestLivePaymentSession:
         assert session._challenge.payment_url == _PAYMENT_URL
         assert session.manifest_id == "manifest-1"
 
-    async def test_get_signer_info_caches_result(self) -> None:
-        calls: list[tuple[str, dict[str, object]]] = []
+    @pytest.mark.parametrize(
+        ("metadata", "expected_metadata"),
+        [
+            (None, None),
+            ("tev=123&bev=456&future=a%2Bb", "tev=123&bev=456&future=a%2Bb"),
+            ("", ""),
+            ({"tev": 123}, None),
+        ],
+    )
+    async def test_get_signer_info_caches_result(
+        self, metadata: object, expected_metadata: str | None
+    ) -> None:
+        response: dict[str, object] = {"address": "opaque-sender", "signature": "opaque-signature"}
+        if metadata is not None:
+            response["metadata"] = metadata
 
-        async def _post_json(
-            url: str,
-            payload: dict[str, object],
-            *,
-            headers: dict[str, str] | None = None,
-            timeout: float = 5.0,
-        ) -> dict[str, object]:
-            del headers, timeout
-            calls.append((url, payload))
-            return {"address": "opaque-sender", "signature": "opaque-signature"}
-
-        with mock.patch("livepeer_gateway.http.post_json", side_effect=_post_json):
+        with mock.patch("livepeer_gateway.http.post_json", return_value=response) as post_json:
             first = await get_signer_info("https://signer.example.com")
             second = await get_signer_info("https://signer.example.com")
 
         assert first is second
         assert first.address == "opaque-sender"
         assert first.sig == "opaque-signature"
-        assert len(calls) == 1
+        assert first.metadata == expected_metadata
+        post_json.assert_awaited_once()

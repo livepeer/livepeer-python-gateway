@@ -36,13 +36,10 @@ class LivePaymentChallenge:
 
 @dataclass(frozen=True)
 class SignerMaterial:
-    """
-    Material returned by the remote signer.
-    address: opaque broadcaster address string.
-    sig: opaque signature string.
-    """
+    """Broadcaster address, signature, and optional opaque metadata from the signer."""
     address: str | None
     sig: str | None
+    metadata: str | None = None
 
 
 @dataclass
@@ -90,7 +87,8 @@ def _signer_material_from_json(
             cause=None,
         ) from None
 
-    return SignerMaterial(address=address, sig=sig)
+    metadata = data.get("metadata")
+    return SignerMaterial(address=address, sig=sig, metadata=metadata if isinstance(metadata, str) else None)
 
 
 @async_lru_cache(maxsize=128)

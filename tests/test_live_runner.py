@@ -26,7 +26,7 @@ from livepeer_gateway.live_runner import (
     stop_runner_session,
     create_proxy,
 )
-from livepeer_gateway.remote_signer import LivePaymentChallenge, LivePaymentSession
+from livepeer_gateway.remote_signer import LivePaymentChallenge, LivePaymentSession, SignerMaterial
 
 
 class TestLiveRunnerHelpers:
@@ -279,7 +279,10 @@ class TestLiveRunnerSession:
 
         assert result.runner is runner
 
-    async def test_paid_call_retries_with_payment_headers(self) -> None:
+    @pytest.mark.parametrize(("advertised_price", "max_price"), [(100, 101.2), (0, 0)])
+    async def test_onchain_call_retries_with_payer_and_payment_headers(
+        self, advertised_price: int, max_price: float
+    ) -> None:
         calls: list[
             tuple[
                 str, str | None, dict[str, object] | None, dict[str, str] | None, float
@@ -295,7 +298,7 @@ class TestLiveRunnerSession:
             mode="persistent",
             orchestrator_url="https://service.example.com",
             raw={},
-            price_info=LiveRunnerPriceInfo(100, "wei", "seconds"),
+            price_info=LiveRunnerPriceInfo(advertised_price, "wei", "seconds"),
         )
 
         class _PaymentSession:
@@ -332,8 +335,8 @@ class TestLiveRunnerSession:
                 live_runner,
                 "get_signer_info",
                 new_callable=mock.AsyncMock,
-                return_value=SimpleNamespace(
-                    address="opaque-payer", sig="opaque-signature"
+                return_value=SignerMaterial(
+                    address="opaque-payer", sig="opaque-signature", metadata="tev=123&bev=456"
                 ),
             ) as sig_mock,
         ):
@@ -358,6 +361,7 @@ class TestLiveRunnerSession:
         assert calls[0][3] == {
             "Accept": "*/*",
             "Livepeer-Payer-Address": "opaque-payer",
+            "Livepeer-Payer-Metadata": "tev=123&bev=456",
         }
         assert sessions == [
             {
@@ -367,7 +371,7 @@ class TestLiveRunnerSession:
                 "app": "livepeer/app",
                 "challenge": _payment_challenge("manifest-1"),
                 "max_price": {
-                    "price": 101.2,
+                    "price": max_price,
                     "currency": "wei",
                     "unit": "seconds",
                 },
@@ -377,6 +381,7 @@ class TestLiveRunnerSession:
         assert calls[1][3] == {
             "Accept": "*/*",
             "Livepeer-Payer-Address": "opaque-payer",
+            "Livepeer-Payer-Metadata": "tev=123&bev=456",
             "Livepeer-Payment": "payment-b64",
             "Livepeer-Segment": "seg-b64",
         }
@@ -442,7 +447,7 @@ class TestLiveRunnerSession:
                 live_runner,
                 "get_signer_info",
                 new_callable=mock.AsyncMock,
-                return_value=SimpleNamespace(
+                return_value=SignerMaterial(
                     address="opaque-payer", sig="opaque-signature"
                 ),
             ),
@@ -465,7 +470,7 @@ class TestLiveRunnerSession:
         assert sessions[1]["challenge"] == _payment_challenge("fixed-manifest")
         assert result.payment_session is None
 
-    async def test_paid_call_restarts_challenge_when_signer_requests_refresh(
+    async def test_onchain_call_restarts_challenge_when_signer_requests_refresh(
         self,
     ) -> None:
         calls: list[
@@ -522,8 +527,8 @@ class TestLiveRunnerSession:
                 live_runner,
                 "get_signer_info",
                 new_callable=mock.AsyncMock,
-                return_value=SimpleNamespace(
-                    address="opaque-payer", sig="opaque-signature"
+                return_value=SignerMaterial(
+                    address="opaque-payer", sig="opaque-signature", metadata="tev=123&bev=456"
                 ),
             ) as sig_mock,
         ):
@@ -538,13 +543,13 @@ class TestLiveRunnerSession:
         challenge_headers = {
             "Accept": "*/*",
             "Livepeer-Payer-Address": "opaque-payer",
+            "Livepeer-Payer-Metadata": "tev=123&bev=456",
         }
         assert [headers for url, _, _, headers in calls if url == runner_url] == [
             challenge_headers,
             challenge_headers,
             {
-                "Accept": "*/*",
-                "Livepeer-Payer-Address": "opaque-payer",
+                **challenge_headers,
                 "Livepeer-Payment": "payment-2",
                 "Livepeer-Segment": "seg-2",
             },
@@ -611,7 +616,7 @@ class TestLiveRunnerSession:
                 live_runner,
                 "get_signer_info",
                 new_callable=mock.AsyncMock,
-                return_value=SimpleNamespace(
+                return_value=SignerMaterial(
                     address="opaque-payer", sig="opaque-signature"
                 ),
             ),
@@ -659,7 +664,7 @@ class TestPaymentSessionCallback:
             mock.patch.object(
                 live_runner,
                 "get_signer_info",
-                mock.AsyncMock(return_value=SimpleNamespace(address="payer")),
+                mock.AsyncMock(return_value=SignerMaterial(address="payer", sig="signature")),
             ),
             mock.patch("livepeer_gateway.http.post_json", signer),
         ):
