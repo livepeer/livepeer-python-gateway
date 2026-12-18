@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -36,13 +37,10 @@ class LivePaymentChallenge:
 
 @dataclass(frozen=True)
 class SignerMaterial:
-    """
-    Material returned by the remote signer.
-    address: opaque broadcaster address string.
-    sig: opaque signature string.
-    """
+    """Broadcaster address, signature, and optional opaque metadata from the signer."""
     address: str | None
     sig: str | None
+    metadata: str | None = None
 
 
 @dataclass
@@ -90,7 +88,11 @@ def _signer_material_from_json(
             cause=None,
         ) from None
 
-    return SignerMaterial(address=address, sig=sig)
+    metadata = data.get("metadata")
+    # HTTP headers disallow ASCII controls other than tabs, and UTF-8 cannot encode surrogates.
+    if not isinstance(metadata, str) or re.search(r"[\x00-\x08\x0a-\x1f\x7f\ud800-\udfff]", metadata):
+        metadata = None
+    return SignerMaterial(address=address, sig=sig, metadata=metadata)
 
 
 @async_lru_cache(maxsize=128)

@@ -4,7 +4,6 @@ import asyncio
 import io
 import json
 from contextlib import ExitStack, asynccontextmanager
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -23,6 +22,7 @@ from livepeer_gateway.errors import (
     NoRunnerAvailableError,
     SignerRefreshRequired,
 )
+from livepeer_gateway.remote_signer import SignerMaterial
 
 
 CHALLENGE = {
@@ -34,7 +34,8 @@ CHALLENGE = {
 
 @pytest.fixture
 def signer(monkeypatch):
-    monkeypatch.setattr(live_runner, "get_signer_info", mock.AsyncMock(return_value=SimpleNamespace(address="payer")))
+    signer_info = SignerMaterial(address="payer", sig="signature", metadata="tev=123&bev=456")
+    monkeypatch.setattr(live_runner, "get_signer_info", mock.AsyncMock(return_value=signer_info))
     payment = mock.AsyncMock(return_value={"payment": "paid", "segCreds": "segment", "state": {}})
     monkeypatch.setattr("livepeer_gateway.http.post_json", payment)
     return payment
@@ -228,6 +229,7 @@ async def test_payment_challenge_does_not_touch_source(stream, payment, signer, 
         request_headers = await headers(reader, expected_request="PATCH /upload?model=test HTTP/1.1")
         attempts += 1
         assert request_headers["Livepeer-Payer-Address"] == "payer"
+        assert request_headers["Livepeer-Payer-Metadata"] == "tev=123&bev=456"
         if "Livepeer-Payment" not in request_headers:
             assert source.iterations == source.reads == 0
             assert request_headers["Content-Length"] == "0"

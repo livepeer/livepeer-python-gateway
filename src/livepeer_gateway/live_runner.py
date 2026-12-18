@@ -42,6 +42,7 @@ _LOG = logging.getLogger(__name__)
 
 _DEFAULT_HEARTBEAT_INTERVAL_S = 5.0
 _LIVE_RUNNER_PAYER_ADDRESS_HEADER = "Livepeer-Payer-Address"
+_LIVE_RUNNER_PAYER_METADATA_HEADER = "Livepeer-Payer-Metadata"
 _LIVE_RUNNER_MODES = frozenset({"persistent", "single-shot"})
 _APP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _RUNNER_PAYMENT_TYPES_BY_UNIT = {
@@ -1037,10 +1038,12 @@ async def call_runner(
         max_price: LiveRunnerPriceInfo | None = None
         if signer_url and runner is not None and runner.price_info is not None:
             max_price = _pad_runner_price(runner.price_info)
-        payer_address = ""
+        payer_headers: dict[str, str] = {}
         if signer_url:
             signer = await get_signer_info(signer_url, _freeze_headers(signer_headers))
-            payer_address = cast(str, signer.address)
+            payer_headers[_LIVE_RUNNER_PAYER_ADDRESS_HEADER] = cast(str, signer.address)
+            if signer.metadata is not None:
+                payer_headers[_LIVE_RUNNER_PAYER_METADATA_HEADER] = signer.metadata
         challenge: LivePaymentChallenge | None = None
         attempts = (max(0, int(max_payment_challenge_retries)) + 1) * 2
         for attempt in range(attempts):
@@ -1049,11 +1052,9 @@ async def call_runner(
             needs_ongoing_funding = False
             # No preferred format: the app, or the upstream it fronts, picks. Only
             # control-plane calls ask for JSON.
-            request_headers: dict[str, str] = {"Accept": "*/*"}
+            request_headers = {"Accept": "*/*", **payer_headers}
             if content_type is not None:
                 request_headers["Content-Type"] = content_type
-            if signer_url:
-                request_headers[_LIVE_RUNNER_PAYER_ADDRESS_HEADER] = payer_address
             # Pending challenge means payment is needed.
             if challenge is not None:
                 payment_session = LivePaymentSession(
