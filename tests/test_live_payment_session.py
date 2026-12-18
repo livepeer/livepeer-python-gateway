@@ -276,7 +276,12 @@ class TestLivePaymentSession:
             (None, None),
             ("tev=123&bev=456&future=a%2Bb", "tev=123&bev=456&future=a%2Bb"),
             ("", ""),
+            ("a\tb", "a\tb"),
             ({"tev": 123}, None),
+            ("\r", None),
+            ("\n", None),
+            ("\0", None),
+            ("\x7f", None),
         ],
     )
     async def test_get_signer_info_caches_result(

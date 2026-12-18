@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -88,7 +89,10 @@ def _signer_material_from_json(
         ) from None
 
     metadata = data.get("metadata")
-    return SignerMaterial(address=address, sig=sig, metadata=metadata if isinstance(metadata, str) else None)
+    # HTTP field values allow tabs but no other ASCII control characters.
+    if not isinstance(metadata, str) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", metadata):
+        metadata = None
+    return SignerMaterial(address=address, sig=sig, metadata=metadata)
 
 
 @async_lru_cache(maxsize=128)
